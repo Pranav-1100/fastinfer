@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+target/
+*.cubin
+ptxas_*.txt
+out/
+.env
+ref_repos/

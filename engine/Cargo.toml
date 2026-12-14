@@ -1,0 +1,6 @@
+[workspace]
+members = ["fi-bench", "fi-engine"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,64 @@
+fastinfer
+
+engine/kernels/fi_gdn_fused.py adapts the GDN recurrence from vLLM's
+fused_sigmoid_gating.py (Apache-2.0), which incorporates code from
+flash-linear-attention under the MIT licence:
+
+  Copyright (c) 2023-2025 Songlin Yang, Yu Zhang
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+bench/fixtures/ninfer_jsonl.json is NInfer's
+examples/cli/messages/scenario_structured_jsonl.json (Apache-2.0), unchanged.
+
+bench/concbench.py SATURATION_SEEDS and wave_seeds() follow NInfer's
+tools/bench/run_serve_concurrency.py (Apache-2.0), so that its JSONL wave can be
+reproduced against other engines.
+
+NInfer (https://github.com/Neroued/ninfer) is licensed under the Apache License 2.0;
+a copy is in LICENSES/Apache-2.0.txt.
+
+The vm/patch_vllm_*.py scripts patch vLLM (https://github.com/vllm-project/vllm,
+Apache License 2.0, copy in LICENSES/Apache-2.0.txt) and contain short excerpts of
+vLLM source as patch anchors and replacements.
+
+bench/concbench.py H2H_PROMPTS (eight prompts) and the three prompts in
+bench/fastbench.py H2H_PROMPTS are from Perence's stage-3 H2H suite
+(experiments/runs/exp-046_stage3_h2h_gb10/stage3_h2h_suite.py), unchanged,
+under the MIT licence:
+
+  Copyright (c) 2026 Pcific Marketplaces Ltd
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
