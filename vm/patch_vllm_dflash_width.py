@@ -183,6 +183,9 @@ class _FiDFlashWidth:
             self.floor_mode = os.getenv("FI_DFL_WIDTH_FLOOR", "bf16").strip()
             if self.floor_mode not in ("bf16", "off", "calib"):
                 raise ValueError("FI_DFL_WIDTH_FLOOR must be bf16, off, or calib")
+            if raw is not None and os.environ.get("FI_PLAN") in ("run38", "run39", "run40"):
+                logger.info("FI_DFL_WIDTH cost table floor=%s round_ms=%s",
+                            self.floor_mode, self.round_ms)
             self.round_ms_floor = (
                 self.round_ms.copy() if self.floor_mode == "bf16" else [0.0] * len(self.round_ms)
             )

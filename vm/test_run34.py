@@ -63,8 +63,10 @@ class Run34Tests(unittest.TestCase):
         d0, d1, ctrl, light = self.cfgs
         d = self.runner["run32_configs"](self.target, self.spec)[-1]
         self.assertEqual(dict(d0, tag="D"), d)
-        for cfg, log_name, tag in ((d0, "g4v32", "run32_D"), (ctrl, "g4v29b", "g_bf16_ctrl")):
-            archived = ROOT / "out" / f"smoke_{log_name}f7.run.log"
+        for cfg, log_name, tag in ((d0, "run32", "run32_D"), (ctrl, "run29b", "g_bf16_ctrl")):
+            archived = ROOT / "out" / f"{log_name}.log"
+            if not archived.is_file():
+                self.skipTest(f"requires the archived {log_name} log at {archived}")
             line = next(line.split(f" START {tag} ", 1)[1] for line in archived.read_text().splitlines()
                         if f" START {tag} " in line)
             flags = (f"{cfg['model']} --served-model-name qwen4 --trust-remote-code --tensor-parallel-size 1 "

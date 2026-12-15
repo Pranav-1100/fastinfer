@@ -5,14 +5,16 @@
 # Safety: everything inside try/finally (ALL DONE always written); heartbeat file for an external watcher; each server/bench
 # in its own process group, SIGKILLed after SIGTERM; GPU must be free before the next start or we abort; global deadline.
 import base64, csv, gzip, json, os, re, signal, subprocess, sys, tempfile, threading, time, urllib.request
+from contextlib import contextmanager
 from math import prod
 from pathlib import Path
 from runpy import run_path
 from shlex import quote
 from shutil import rmtree, which
+from statistics import mean, stdev
 
 T_START = time.time()
-PLAN = os.environ.get("FI_PLAN", "run4")
+PLAN = os.environ.get("FI_PLAN", "run34")
 RUN25 = PLAN == "run25"
 RUN26 = PLAN == "run26"
 RUN27 = PLAN == "run27"
@@ -25,15 +27,24 @@ RUN31 = PLAN == "run31"
 RUN32 = PLAN == "run32"
 RUN33 = PLAN == "run33"
 RUN34 = PLAN == "run34"
-PUBLIC_PLANS = RUN26 or RUN27 or RUN28 or RUN29_FAMILY or RUN30 or RUN31 or RUN32 or RUN33 or RUN34
+RUN35 = PLAN == "run35"
+RUN36 = PLAN == "run36"
+RUN37 = PLAN == "run37"
+RUN38 = PLAN == "run38"
+RUN39 = PLAN == "run39"
+RUN40 = PLAN == "run40"
+PUBLIC_PLANS = RUN26 or RUN27 or RUN28 or RUN29_FAMILY or RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40
+if not PUBLIC_PLANS:
+    raise SystemExit(f"Unknown public plan {PLAN!r}. Choose run26 through run40 (including run29b).")
 LOSSY_C1 = PLAN in ("run23", "run25", "run26", "run28")
-LOCAL_MODELS = LOSSY_C1 or RUN29_FAMILY or RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or PLAN in ("run17", "run18", "run24", "run27")
+LOCAL_MODELS = LOSSY_C1 or PUBLIC_PLANS or PLAN in ("run17", "run18", "run24", "run27")
 NEW_PLAN = LOCAL_MODELS or PLAN == "run13e"
 RUN22 = PLAN in ("run22a", "run22b")
 TIMED_PLAN = NEW_PLAN or RUN22 or PLAN in ("run16", "run19", "run20", "run21")
 DEADLINE_S = float(os.environ.get("FI_DEADLINE_MIN", "118")) * 60
 if TIMED_PLAN:
-    DEADLINE_S = min(DEADLINE_S, (60 if PLAN == "run13e" else 70 if RUN29B else 100 if RUN30 or RUN31 or RUN33
+    DEADLINE_S = min(DEADLINE_S, (60 if PLAN == "run13e" else 70 if RUN29B else 45 if RUN40 else 90 if RUN39
+                                 else 100 if RUN30 or RUN31 or RUN33 or RUN35 or RUN36 or RUN37 or RUN38
                                  else 105 if RUN32 or RUN34 else 115 if RUN29 else 118) * 60)
 ARM_RESERVE_S = 0
 FI = "/content/fi"; RUN = f"{FI}/runs"; os.makedirs(RUN, exist_ok=True)
@@ -63,12 +74,34 @@ RUN28_CONTROL = "q_nvfp4x_marlin_body_attn8"
 K30 = "patch_vllm_k30"
 K31 = "patch_vllm_k31"
 RUN33_TRACES = ("run31_best_combo.routes.jsonl", "run31_d_gdn_fused.routes.jsonl")
+RUN36_PATCHES = {
+    "HC": ("FI_HC_TRITON120", "patch_vllm_hc_triton120"),
+    "MOEALIGN": ("FI_MOE_ALIGN1CTA", "patch_vllm_moe_align1cta"),
+    "CTXKV": ("FI_DFL_CTXKV", "patch_vllm_dflash_ctxkv"),
+}
+RUN36_LADDER = (1, 8, 32)
+RUN36_D0_END_MIN = 7
+RUN37_NVFP4_ORDER = ("A0", "A1", "A3", "C1", "C1", "A3", "A1", "A0")
+RUN37_BF16_ORDER = ("L_ctrl", "L", "L+OV", "L+OV", "L")
+RUN37_PATCHES = {"adapt": "patch_vllm_dflash_adapt", "rowmask": "patch_vllm_moe_rowmask",
+                 "overlap": "patch_vllm_gdn_overlap", "align": "patch_vllm_moe_align1cta"}
+RUN37_WIDTH_MS = "5.0,5.2,5.4,5.6,5.8,6.0,6.2,6.4"
+RUN38_NVFP4_ORDER = ("B0", "N1", "N1", "B0")
+RUN38_BF16_ORDER = ("L_ctrl", "L+OVs", "L", "L+OVs", "L_ctrl")
+RUN38_X1_MIN, RUN38_BF16_MIN = 45, 40
+RUN38_NVFP4_ARM_MIN, RUN38_BF16_ARM_MIN = 5, 8
+RUN38_QUALITY = {("B0", 1), ("N1", 1), ("B0", 2)}
+# Same D0 recipe, reference and teacher-forced KL harness in archived run32 D and run34 D0.
+RUN37_D0_KL = (0.08422880617316272, 0.08408240245876929)
+# The two archived values differ by only 0.17%, so a third same-recipe sample exceeds their max about
+# one time in three. KL is teacher-forced prefill, where neither ADAPT nor the 8-row mask runs. Allow 1% headroom.
+RUN37_KL_CEILING = 1.01 * max(RUN37_D0_KL)
 K32 = "patch_vllm_k32"
 RUN30_CORE = ("gdn", "qsa", "shared")
 RUN30_GATE_MIN, RUN30_BENCH_MIN, RUN30_DOWNLOAD_MIN, RUN30_ARM_MIN = 8, 15, 7, 12
 # run31: the 1-user server is run26 best_combo + K30 exactly as run30 arm C (FI_K30=1, draft,gdn,qsa,shared).
 # This is the WQ config that run30's `test_k30.py --gpu --bench` validated and published on the G4
-# (run 30 wq_config.json, WQ GATE: GO classes=gdn,qsa,shared).
+# (WQ GATE: GO classes=gdn,qsa,shared).
 # Rerunning the bench would need the 70 GB BF16 checkpoint, so run31 embeds it and only rebuilds the cubin.
 RUN31_WQ_CONFIG = {"12288x2048": {"kw": 1, "splits": 1}, "2048x4096": {"kw": 4, "splits": 1},
                    "1024x2048": {"kw": 4, "splits": 1}, "2048x512": {"kw": 4, "splits": 1},
@@ -80,7 +113,7 @@ RUN32_NINFER = {"greedy_c1": 1115, "greedy_c8": 4185, "sampled_c1": 1011, "sampl
 RUN34_LADDER = (1, 8, 16, 32)
 RUN34_NINFER = RUN32_NINFER | {"greedy_c16": 6190, "sampled_c16": 5998, "sampled_c32": 8508}
 RUN34_MIXED_MTP3 = {64: 4330, 128: 5841, 256: 7822}
-# run29b client steady tok/s (run 29b log). 537 in the run 29b results is C=1 whole-wave;
+# run29b client steady tok/s. The recorded 537 tok/s at C=1 is whole-wave;
 # run34 divides steady by steady, so use steady for both arms and compare each arm with its run29b twin.
 RUN34_BF16_REFERENCE = {"L_ctrl": ("g_bf16_ctrl", {1: 545.71, 32: 5177.42}),
                         "L": ("g_bf16_fused", {1: 539.29, 32: 5395.96})}
@@ -189,8 +222,8 @@ def serve(tag, model_path, extra, port, start_limit, env_extra=None, max_seqs=1,
     """Start vllm serve; return (proc, slog, ready)."""
     args = [f"{FI}/.venv/bin/vllm", "serve", model_path, "--served-model-name", "qwen4", "--trust-remote-code",
             "--tensor-parallel-size", "1", "--max-num-seqs", str(max_seqs), "--host", "127.0.0.1", "--port", str(port)] + extra
-    free_limit = 30 if RUN30 or RUN31 or RUN32 or RUN33 or RUN34 else 180
-    if RUN29B or RUN30 or RUN31 or RUN32 or RUN33 or RUN34:
+    free_limit = 30 if RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40 else 180
+    if RUN29B or RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40:
         free_limit = min(free_limit, max(1, left() - ARM_RESERVE_S - RUN25_CLEANUP_MIN * 60))
     require_gpu_free(limit=free_limit)
     log("START", tag, " ".join(args[2:]))
@@ -211,8 +244,13 @@ def serve(tag, model_path, extra, port, start_limit, env_extra=None, max_seqs=1,
                    VLLM_BATCH_INVARIANT="0", FI_MOE_ROUTE="0", FI_MOE_ROUTE_FI="0")
     if RUN28:
         env.update(RUN28_OFF)
-    if RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34:
+    if RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40:
         env.update(FI_GDN_FUSED="0", FI_DFL_STRUCT="0", VLLM_B12X_MOE_FP4_FORCE_A16="0")
+    if RUN37 or RUN38 or RUN39 or RUN40:
+        env.update(FI_DFL_ADAPT="0", FI_DFL_ADAPT_LOG_EVERY="200", FI_MOE_ROWMASK="0",
+                   FI_GDN_OVERLAP="0", FI_MOE_ALIGN1CTA="0")
+    if RUN38 or RUN40:
+        env.pop("FI_GDN_OVERLAP_MAX_REQS", None)
     env.update(env_extra or {})  # per-config overrides (e.g. VLLM_USE_RUST_FRONTEND=1) win
     proc = subprocess.Popen([*wrapper, *args], stdout=slog, stderr=subprocess.STDOUT, preexec_fn=os.setsid, env=env)
     ready = False
@@ -288,7 +326,7 @@ def log_run24_startup(tag, server_log):
 
 
 def log_body_startup(tag, mode, server_log):
-    # the backend table groups identical kernels into counted rows.
+    # The backend table groups identical kernels into counted rows.
     cutlass_linears = 0
     fused_context_kv = False
     full_graph = False
@@ -1050,7 +1088,7 @@ def run29_arms(control, bf16, spec_with_target_head, measured):
             cfg = dict(base | cfg, wave="1", sampled="1" if base["sampled"] else False,
                        kl=False, parent=base["tag"])
         elif cfg is bf16:
-            # only overlays whose own NVFP4 arm also produced a valid wave (gate PASS alone is not
+            # Only overlays whose own NVFP4 arm also produced a valid wave (gate PASS alone is not
             # enough: a server that fails with the flag on would waste the 19-min BF16 download + start).
             ok = {patch: flag for patch, (flag, arm) in passed.items() if arm in measured}
             log(f"RUN29 g_bf16_twin overlays {sorted(ok.values())} (gate passed: {sorted(f for f, _ in passed.values())})")
@@ -1090,7 +1128,7 @@ def run29b_arms(public, mixed, bf16, spec_with_target_head):
         else:
             yield dict(run29b_fused_config(cfg, spec_with_target_head), reserve_min=bf16_pair_min)
 
-    # run29's BF16 start took 485 s against a 540 s limit; C=1 is the strict parity point.
+    # Run29's BF16 start took 485 s against a 540 s limit; C=1 is the strict parity point.
     ctrl = dict(bf16, tag="g_bf16_ctrl", start_s=660, wave="1,32", sampled=False, wave_timeout=240,
                 model=MODEL, download=("Qwen/Qwen4-35B-A3B", MODEL_REV),
                 env=dict(bf16["env"], FI_GDN_FUSED="0", FI_DFL_STRUCT="0"))
@@ -1103,13 +1141,13 @@ def run29b_arms(public, mixed, bf16, spec_with_target_head):
         log("RUN29B RESULT g_bf16_fused SKIP GPU gate unavailable or failed")
 
 
-def run29b_wave_parity(ref, tag, *, compare_c32=True):
-    # run29's archived C=32 T=0 waves were not batch-invariant (32 copies of the same prompt gave
+def run29b_wave_parity(ref, tag, *, compare_c32=True, wave_suffix="_wave"):
+    # Run29's archived C=32 T=0 waves were not batch-invariant (32 copies of the same prompt gave
     # 7 distinct streams on g_bf16_twin, 4 on the NVFP4 control), so C=32 cross-run parity would FAIL even for a
     # bit-identical kernel. The strict check is C=1 (one request, no batch-composition effects); C=32 is reported
     # as information only, with each side's within-wave distinct-stream count as its noise floor.
     def read_wave(name, ladder):
-        with Path(RUN, f"{name}_wave.conc.jsonl").open() as stream:
+        with Path(RUN, f"{name}{wave_suffix}.conc.jsonl").open() as stream:
             # The single-request wave is first. Its parity can still be reported
             # if a later C=32 measurement times out or fails.
             rows = [json.loads(line) for line in stream] if compare_c32 else [json.loads(next(stream, ""))]
@@ -1162,7 +1200,7 @@ def run29_report(cfg, port, server_log, measured):
     followup = PLAN == "run29b"
     for label in ("wave", "sampled", "h2h_conc"):
         Path(RUN, f"{tag}_{label}.conc_summary.json").unlink(missing_ok=True)
-    # wave mode has no warmup and b..g measure C=32 first on a fresh server, while the control's C=32
+    # Wave mode has no warmup and b..g measure C=32 first on a fresh server, while the control's C=32
     # follows its C=1 wave (as in run27). A short untimed C=32 wave on every arm removes that cold-start asymmetry.
     warm = sh(f"cd {FI} && {PY} concbench.py --url http://127.0.0.1:{port} --model qwen4 --out {RUN} --mode wave "
               f"--fixture fixtures/ninfer_jsonl.json --max-tokens 256 --conc 32 --temperature 0 --tag {tag}_warmup",
@@ -1767,7 +1805,8 @@ def run32_configs(target, spec):
 def run32_audit(cfg, server_log):
     startup = Path(server_log).read_text(errors="replace")
     fp8 = "\n".join(line for line in startup.splitlines() if "| CutlassFp8LinearKernel" in line)
-    required = ["FI_DFL_WIDTH captured target graphs"]
+    required = (["FI_DFL_ADAPT enabled"] if cfg["env"].get("FI_DFL_ADAPT") == "1"
+                else ["FI_DFL_WIDTH captured target graphs"])
     marlin = cfg["extra"][cfg["extra"].index("--moe-backend") + 1] == "marlin"
     required += ["MarlinExperts [w=nvfp4, a=none]" if marlin else "B12xExperts [w=nvfp4, a=nvfp4]"]
     light = cfg["env"].get("FI_DFL_BODY") == "fp8"
@@ -1818,6 +1857,7 @@ def run32_wave(tag, port, label, concurrency, temperature, scrape, keys, *, plan
     name = f"{plan}_{tag}_{label}_c{concurrency}"
     path = Path(RUN, f"{name}.conc_summary.json")
     path.unlink(missing_ok=True)
+    Path(RUN, f"{name}.conc.jsonl").unlink(missing_ok=True)
     url = f"http://127.0.0.1:{port}"
     before = scrape(url)
     rc = sh(f"{run31_wave_command(port)} --conc {concurrency} --temperature {temperature} "
@@ -1837,20 +1877,21 @@ def run32_wave(tag, port, label, concurrency, temperature, scrape, keys, *, plan
                   completion_tokens=point["completion_tokens"], n_err=point["n_err"], jsonl=point["jsonl"],
                   **run32_spec_stats(before, after, decode_seconds, keys))
     if max_tokens == 8192:
-        reference = RUN34_NINFER if plan == "run34" else RUN32_NINFER
+        reference = RUN34_NINFER if plan in ("run34", "run36", "run38") else RUN32_NINFER
         ref = reference[f"{label}_c{concurrency}"]
         result.update(ninfer_tok_s=ref, ratio_vs_ninfer=steady / ref if steady is not None else None)
     return result
 
 
 def run32_kl(tag, url, *, plan="run32",
-             scope="teacher-forced prefill; K30/K32 M<=8 kernels not exercised"):
+             scope="teacher-forced prefill; K30/K32 M<=8 kernels not exercised", teacher_distributions=False):
     qd = Path(RUN, f"qual_{plan}_{tag}")
     qd.mkdir(exist_ok=True)
     summary = qd / "cmp.summary.json"
     summary.unlink(missing_ok=True)
     rc = sh(f"cd {FI} && {PY} qualbench.py --mode cmp --url {url} --out {qd} "
-            f"--ref {FI}/qual_ref_bf16.jsonl --budget-seconds 270", timeout=300, check=False)
+            f"--ref {FI}/qual_ref_bf16.jsonl --budget-seconds 270"
+            + (" --teacher-distributions" if teacher_distributions else ""), timeout=300, check=False)
     try:
         quality = json.loads(summary.read_text())
         if (rc or quality["ref_skipped"] or quality["n"] != 50 or quality["ok"] != 50
@@ -2214,13 +2255,13 @@ def run34_arm(cfg, scrape, keys, *, minimum, maximum, reserve=0):
     return run34_result(tag, "FAIL" if problems else "OK", **details)
 
 
-def run34_gdn_gates():
-    reserve = (RUN25_CLEANUP_MIN + 13) * 60
+def run34_gdn_gates(*, plan="run34", minimum=13):
+    reserve = (RUN25_CLEANUP_MIN + minimum) * 60
     return run22_gate(
-        ("patch_vllm_gdn_replay",), "run34_gdn_replay", f"cd {FI} && {PY} test_gdn_replay_bits.py", 330,
+        ("patch_vllm_gdn_replay",), f"{plan}_gdn_replay", f"cd {FI} && {PY} test_gdn_replay_bits.py", 330,
         required=("PASS GDN replay Stage 0",), reserve_seconds=reserve,
     ) and run22_gate(
-        (GDN_FUSED,), "run34_gdn_fused", f"{PY} {FI}/test_gdn_fused_bits.py --gpu", 330,
+        (GDN_FUSED,), f"{plan}_gdn_fused", f"{PY} {FI}/test_gdn_fused_bits.py --gpu", 330,
         required=("PASS GPU GDN fused:",), reserve_seconds=reserve,
     )
 
@@ -2302,6 +2343,1597 @@ def run34_execute(configs):
         run34_result("D2", "SKIP", parent=parent, reason="valid D0/D1 parent or NVFP4 checkpoint unavailable")
     log("RUN34 BEST " + json.dumps(dict(arm=parent, scores=scores,
                                         criterion="geomean of eight steady JSONL ratios vs NInfer"), sort_keys=True))
+
+
+def run35_result(tag, status, **details):
+    log(f"RUN35 RESULT {tag} {status} {json.dumps(details, sort_keys=True)}")
+    return dict(status=status, **details)
+
+
+def run35_width(cfg, cutoff):
+    # Pin both endpoints to isolate the cumulative cutoff from threshold adaptation.
+    return dict(cfg, cutoff=cutoff, env=dict(cfg["env"], FI_DFL_WIDTH="conf",
+                FI_DFL_CONF_BASE=str(cutoff), FI_DFL_CONF_LOW=str(cutoff),
+                FI_DFL_CONF_MIN_PROB="0", FI_DFL_CONF_MIN_MARGIN="0"))
+
+
+def run35_configs(target, spec):
+    d0, _, ctrl, _ = run34_configs(target, spec)
+    # The run34 light BF16 drafter failed C=1 parity. Use the run29b fused twin
+    # with the same proposer as its validated BF16 control.
+    lossless = dict(ctrl, tag="L", recipe="run29b g_bf16_fused",
+                    env=dict(ctrl["env"], FI_GDN_FUSED="1"), needs=[*ctrl["needs"], GDN_FUSED])
+    return d0, ctrl, lossless
+
+
+def run35_struct_parity(ref, name):
+    def read_struct(arm):
+        with Path(RUN, f"{arm}.basalt.jsonl").open() as stream:
+            rows = [row for line in stream if (row := json.loads(line))["id"] == "struct"]
+        if ([(row["seed"], row["pass_number"]) for row in rows] != [(0, 1), (0, 2)]
+                or any(row["error"] or not row["prompt_token_ids"] or not row["token_ids"]
+                       or len(row["token_ids"]) != row["completion_tokens"] for row in rows)):
+            raise ValueError(f"{arm}: incomplete struct token streams")
+        return rows
+
+    def first_diff(a, b):
+        index = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        return min(len(a), len(b)) if index is None and len(a) != len(b) else index
+
+    try:
+        reference = read_struct(ref)
+        # Run32 D and run34 D0 (same recipe) split at JSONL token 82, so report the
+        # reference's own pass-1 vs pass-2 split as the noise floor for a FAIL. Information only.
+        noise = dict(reference_pass1_vs_pass2_first_mismatch=first_diff(*(row["token_ids"] for row in reference)))
+        for control, candidate in zip(reference, read_struct(name)):
+            if control["prompt_token_ids"] != candidate["prompt_token_ids"]:
+                raise ValueError("struct prompt token IDs differ")
+            expected, actual = control["token_ids"], candidate["token_ids"]
+            mismatch = first_diff(expected, actual)
+            if mismatch is not None:
+                return dict(status="FAIL", pass_number=candidate["pass_number"], first_mismatch_token_index=mismatch,
+                            reference_tokens=len(expected), candidate_tokens=len(actual), **noise)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return dict(status="UNAVAILABLE", error=str(exc))
+    return dict(status="PASS", passes=2, **noise)
+
+
+def run35_parity(ref, name):
+    struct = run35_struct_parity(ref, name)
+    wave = run29b_wave_parity(ref, name, compare_c32=False, wave_suffix="_greedy_c1")
+    status = "PASS" if struct["status"] == wave["status"] == "PASS" else "FAIL"
+    result = dict(status=status, reference=ref, struct=struct, greedy_c1=wave)
+    log(f"RUN35 PARITY {status} {name} {json.dumps(result, sort_keys=True)}")
+    return result
+
+
+def run35_arm(cfg, scrape, keys, *, minimum, maximum, reserve=0):
+    global ARM_RESERVE_S
+    tag, port = cfg["tag"], 8234
+    name = f"run35_{tag}"
+    missing = set(cfg["needs"]) - PATCHED
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    if missing or usable < (minimum + reserve) * 60:
+        return run35_result(tag, "SKIP", reason="required patches or time budget", missing=sorted(missing))
+    ARM_RESERVE_S = max(reserve * 60, usable - maximum * 60)
+    points, problems = {}, []
+    details = dict(recipe=cfg["recipe"], cutoff=cfg.get("cutoff"), points=points, problems=problems)
+    proc = slog = None
+    try:
+        proc, slog, ready = serve(name, cfg["model"], server_extra(cfg), port, cfg["start_s"],
+                                  cfg["env"], max_seqs=cfg["seqs"])
+        if not ready:
+            raise RuntimeError("server failed to start")
+        ladder = (1, 8) if tag.startswith("W") else (1,)
+        for c in reversed(ladder):
+            rc = sh(f"{run31_wave_command(port)} --conc {c} --temperature 0 --max-tokens 256 "
+                    f"--tag {name}_warmup_c{c}", timeout=90, check=False)
+            log(f"RUN35 WARMUP {tag} C={c} rc={rc}")
+            if rc:
+                problems.append(f"C={c} warmup rc={rc}")
+
+        if tag == "D0" or tag.startswith("W"):
+            details["audit"] = run32_audit(cfg, slog.name)
+        else:
+            startup = Path(slog.name).read_text(errors="replace")
+            if ("FI_GDN_REPLAY enabled:" not in startup
+                    or ("FI_GDN_FUSED enabled:" in startup) != (tag != "L_ctrl")
+                    or "FI_DFL_WIDTH captured target graphs" not in startup
+                    or any(marker in startup for marker in ("FI_DFL_BODY=fp8 quantized", "FI_DFL_VOCAB active:",
+                                                            "FI_WQ ready", "FI_WQ dispatched"))):
+                raise ValueError("BF16 startup audit: GDN, width, drafter, or K30 disagrees with recipe")
+
+        for ext in ("basalt.jsonl", "basalt_summary.json"):
+            Path(RUN, f"{name}.{ext}").unlink(missing_ok=True)
+        rc = sh(f"cd {FI} && {PY} basaltbench.py --url http://127.0.0.1:{port} --model qwen4 "
+                f"--fixture fixtures/basalt_bench.json --out {RUN} --tag {name}", timeout=240, check=False)
+        path = Path(RUN, f"{name}.basalt_summary.json")
+        if path.is_file():
+            basalt = points["basalt"] = json.loads(path.read_text())
+            if any(row["spec"] is None for row in basalt["fixtures"].values()):
+                problems.append("Basalt speculative counters unavailable")
+        if rc or not points.get("basalt", {}).get("valid"):
+            problems.append(f"incomplete Basalt benchmark rc={rc}")
+
+        for c in ladder:
+            try:
+                wave = points[f"greedy_c{c}"] = run32_wave(tag, port, "greedy", c, 0, scrape, keys, plan="run35")
+                if not wave["valid"]:
+                    problems.append(f"invalid JSONL wave C={c}")
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                problems.append(f"JSONL wave C={c}: {exc}")
+
+        if cfg.get("cutoff") is not None:
+            server_log = Path(slog.name).read_text(errors="replace")
+            stats = re.findall(r"FI_DFL_WIDTH stats mode=conf .*", server_log)
+            if stats:
+                details["confidence_first_stats"] = stats[0]
+                details["confidence_last_stats"] = stats[-1]
+            else:
+                problems.append("confidence width stats unavailable")
+        if ref := cfg.get("parity_ref"):
+            parity = details["parity"] = run35_parity(f"run35_{ref}", name)
+            if parity["status"] != "PASS":
+                problems.append("C=1 greedy parity FAIL")
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        problems.append(str(exc))
+    finally:
+        if proc is not None:
+            killgroup(proc)
+        if slog is not None:
+            slog.close()
+        ARM_RESERVE_S = 0
+    return run35_result(tag, "FAIL" if problems else "OK", **details)
+
+
+def run35_execute(configs):
+    global local_model
+    d0, ctrl, lossless = configs
+    bench = run_path(f"{FI}/fastbench.py")
+    scrape, keys = bench["scrape"], bench["SPEC"]
+    cleanup = RUN25_CLEANUP_MIN
+    bf16_reserve = 33  # Checkpoint download plus two BF16 starts and benchmarks.
+    log(f"RUN35 BUDGET {DEADLINE_S / 60:g} min including setup; {cleanup} min for cleanup; "
+        f"width sweep reserves {bf16_reserve} min for BF16")
+
+    downloaded = False
+    if left() >= (cleanup + 20) * 60:
+        local_model = d0["model"]
+        downloaded = download_local_model(*d0["download"], local_model,
+                                          timeout=min(720, left() - (cleanup + 12) * 60)) == 0
+    run35_result("nvfp4_checkpoint", "OK" if downloaded else "SKIP")
+    k30 = downloaded and left() >= (cleanup + 12) * 60 and run31_k30_prepare(d0, report=run35_result)
+    control = (run35_arm(d0, scrape, keys, minimum=9, maximum=14) if k30 else
+               run35_result("D0", "SKIP", reason="NVFP4 checkpoint, K30, or time budget unavailable"))
+
+    def greedy_rates(result):
+        points = result["points"]
+        return dict(struct_tok_s=points["basalt"]["fixtures"]["struct"]["decode_tok_s"],
+                    jsonl_c1_tok_s=points["greedy_c1"]["steady_tok_s"])
+
+    # Conf lost to auto in run16 (-5%) and run17 (-12%), so a W arm must also beat
+    # D0 (auto width) on both greedy rates before its cutoff is carried to BF16.
+    baseline = greedy_rates(control) if control["status"] == "OK" else None
+    scores = {}
+    # 14 Dec: D0 is not run-to-run token-identical (run32 D vs run34 D0 split at token 82 on the same prompt), so a strict
+    # parity gate against D0 cannot pass; the width sweep is off unless FI_RUN35_WIDTH=1 (saves ~13 GPU-minutes).
+    sweep = (("W1", 0.15), ("W2", 0.25), ("W3", 0.35)) if os.environ.get("FI_RUN35_WIDTH") == "1" else ()
+    for tag, cutoff in (("W1", 0.15), ("W2", 0.25), ("W3", 0.35)):
+        if not sweep:
+            run35_result(tag, "SKIP", cutoff=cutoff, reason="width sweep off (FI_RUN35_WIDTH!=1)")
+            continue
+        if control["status"] != "OK":
+            run35_result(tag, "SKIP", cutoff=cutoff, reason="valid D0 control unavailable")
+            continue
+        cfg = run35_width(dict(d0, tag=tag, parity_ref="D0"), cutoff)
+        result = run35_arm(cfg, scrape, keys, minimum=9, maximum=13, reserve=bf16_reserve)
+        if result["status"] == "OK" and result["parity"]["status"] == "PASS":
+            scores[tag] = dict(cutoff=cutoff, **greedy_rates(result))
+    eligible = [tag for tag in scores if all(scores[tag][key] > baseline[key] for key in baseline)]
+    winner = max(eligible, key=lambda tag: (scores[tag]["struct_tok_s"], scores[tag]["jsonl_c1_tok_s"]), default=None)
+    log("RUN35 BEST " + json.dumps(dict(arm=winner, scores=scores, d0=baseline, beat_d0=eligible,
+                                        criterion="parity PASS and faster than D0 on both greedy struct decode tok/s "
+                                        "and greedy JSONL C=1 steady tok/s; rank by struct, then JSONL C=1; "
+                                        "ties favor sweep order"), sort_keys=True))
+
+    # The NVFP4 arms are finished. Free disk before the BF16 download.
+    if local_model:
+        drop_local_model(local_model, diagnostics=False)
+        local_model = None
+    gates = left() >= (cleanup + bf16_reserve) * 60 and run34_gdn_gates(plan="run35", minimum=bf16_reserve)
+    run35_result("gdn_gates", "OK" if gates else "SKIP", reason=None if gates else "GPU gate or time budget")
+    bf16 = False
+    if gates and left() >= (cleanup + 29) * 60:
+        local_model = ctrl["model"]
+        rc = download_local_model(*ctrl["download"], local_model, timeout=min(720, left() - (cleanup + 24) * 60))
+        bf16 = rc == 0
+        if rc == 75:
+            local_model = None  # Disk preflight rejected the download before writing files.
+    run35_result("bf16_checkpoint", "OK" if bf16 else "SKIP")
+    ref = (run35_arm(ctrl, scrape, keys, minimum=11, maximum=14, reserve=12) if bf16 else
+           run35_result("L_ctrl", "SKIP", reason="BF16 checkpoint, GDN gates, or time budget unavailable"))
+    lossless = dict(lossless, parity_ref="L_ctrl")
+    if ref["status"] != "OK":
+        run35_result("L", "SKIP", reason="valid BF16 C=1 control unavailable", width_winner=winner)
+        return
+    # The run29b-proven L is the job's primary BF16 measurement, so it runs first.
+    run35_arm(lossless, scrape, keys, minimum=11, maximum=15)
+    if winner:
+        candidate = run35_width(dict(lossless, tag="L-W", recipe=f"{lossless['recipe']} + {winner}"),
+                                scores[winner]["cutoff"])
+        run35_arm(candidate, scrape, keys, minimum=11, maximum=15)
+    else:
+        run35_result("L-W", "SKIP", reason="no W arm passed parity and beat D0")
+
+
+def run36_report(tag, status, *, kind="RESULT", **details):
+    log(f"RUN36 {kind} {tag} {status} {json.dumps(details, sort_keys=True)}")
+    return dict(status=status, **details)
+
+
+def run36_kernel_gates():
+    traces = " ".join(f"{FI}/routes/{name}" for name in RUN33_TRACES)
+    commands = {
+        "MOEALIGN": (f"{PY} test_moe_align1cta_output.py --trace {traces} && "
+                     f"{PY} test_moe_align1cta.py", 360),
+        "CTXKV": (f"{PY} test_dflash_ctxkv.py", 240),
+        "HC": (f"{PY} test_hc_triton120.py", 240),
+    }
+    gates = {}
+    for name, (command, timeout) in commands.items():
+        _, patch = RUN36_PATCHES[name]
+        archive = f"run36_{name.lower()}_gate"
+        if patch not in PATCHED or left() <= (RUN25_CLEANUP_MIN + 25) * 60:
+            status = run36_report(name, "SKIP", kind="GATE", reason="overlay or gate budget unavailable")
+        else:
+            rc, _ = run22_gate_log(archive, f"cd {FI} && {command}", timeout,
+                                   reserve_seconds=(RUN25_CLEANUP_MIN + 25) * 60)
+            status = run36_report(name, "PASS" if rc == 0 else "FAIL", kind="GATE", rc=rc, log=f"{archive}.log")
+        gates[name] = status["status"] == "PASS"
+    return gates
+
+
+def run36_config(base, tag, *patches, force_flashinfer=False, **settings):
+    env = dict(base["env"])
+    needs = list(base["needs"])
+    for name, (flag, patch) in RUN36_PATCHES.items():
+        env[flag] = "1" if name in patches else "0"
+        if name in patches:
+            needs.append(patch)
+    spec = dict(base["spec"])
+    if force_flashinfer:
+        spec["attention_backend"] = "FLASHINFER"
+    return dict(base, tag=tag, env=env, needs=needs, spec=spec, overlays=patches,
+                flashinfer=force_flashinfer or "CTXKV" in patches, **settings)
+
+
+def run36_drafter_audit(startup, ctxkv=False):
+    # The target uses other attention modules too. Match the five draft layers
+    # in the backend table, with the row's backend column immediately before them.
+    row = re.search(r"\bFLASHINFER \[kv_cache=(?:fp8(?:_e4m3)?|auto|bf16|bfloat16)\]\s*\|\s*"
+                    r"model\.layers\.\[0-4\]\.self_attn\.attn(?:\s|$)", startup)
+    checks = {
+        "drafter_flashinfer": bool(row),
+        "blnhc": "Using BLNHC KV cache layout" in startup,
+        "full_graph": "Capturing dflash2 CUDA graphs (FULL)" in startup,
+        "draft_eager": "running the draft eagerly" in startup.lower(),
+        "flashinfer_disabled": "FlashInfer kernels are disabled" in startup,
+    }
+    ok = checks["drafter_flashinfer"] and checks["blnhc"] and checks["full_graph"]
+    ok = ok and not checks["draft_eager"] and not checks["flashinfer_disabled"]
+    if ctxkv:
+        # The backend switch alone does not prove the fused QK-norm/RoPE/KV insert is live.
+        fused = re.findall(r"FI_DFL_CTXKV fused qknorm_rope_kv_insert layers=(\d+)/(\d+) context_writer=(\w+)",
+                           startup)
+        checks["ctxkv_layers"] = [f"{a}/{b}" for a, b, _ in fused]
+        checks["ctxkv_context_writer"] = any(writer == "True" for _, _, writer in fused)
+        ok = ok and bool(fused) and all(a == b and int(b) > 0 for a, b, _ in fused)
+    if not ok:
+        raise ValueError(f"FlashInfer drafter audit failed: {checks}")
+    return checks
+
+
+def run36_basalt(name, port, *, struct_only):
+    for ext in ("basalt.jsonl", "basalt_summary.json"):
+        Path(RUN, f"{name}.{ext}").unlink(missing_ok=True)
+    select = "--struct-only" if struct_only else "--seed-zero"
+    rc = sh(f"cd {FI} && {PY} basaltbench.py --url http://127.0.0.1:{port} --model qwen4 "
+            f"--fixture fixtures/basalt_bench.json --out {RUN} --tag {name} {select}", timeout=150, check=False)
+    result = json.loads(Path(RUN, f"{name}.basalt_summary.json").read_text())
+    expected = {"struct"} if struct_only else {"conv", "struct", "prose"}
+    if (rc or not result["valid"] or set(result["fixtures"]) != expected or result["n_requests"] != 2 * len(expected)
+            or result["primary_seed"] != 0 or result["reported_pass"] != 2
+            or any(not 0 < (row["decode_tok_s"] or 0) < float("inf") for row in result["fixtures"].values())):
+        raise ValueError(f"incomplete Basalt benchmark rc={rc}")
+    return result
+
+
+def run36_arm(cfg, scrape, keys, *, reserve=0):
+    global ARM_RESERVE_S
+    tag, port = cfg["tag"], 8236
+    name = f"run36_{tag}"
+    smoke, lossless = cfg.get("smoke", False), cfg.get("lossless", False)
+    quality, basalt = cfg.get("quality", False), cfg.get("basalt", False)
+    minimum, maximum = ((4, 6) if smoke else (7, 11) if lossless else
+                        (8, 12) if quality else (7, 10) if basalt else (5, 8))
+    kind = "GATE" if smoke else "RESULT"
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    if missing := sorted(set(cfg["needs"]) - PATCHED):
+        return run36_report(tag, "SKIP", kind=kind, reason="required overlays unavailable", missing=missing)
+    if usable < (minimum + reserve) * 60:
+        return run36_report(tag, "SKIP", kind=kind, reason="time budget")
+    # Keep shutdown outside the server/benchmark allowance and protect later arms.
+    ARM_RESERVE_S = max(reserve * 60, usable - maximum * 60) + 30
+    proc = slog = None
+    points, problems = {}, []
+    details = dict(recipe=cfg["recipe"], overlays=cfg["overlays"], draft_config_backend=cfg["spec"]["attention_backend"],
+                   points=points, problems=problems)
+    stage_errors = (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError)
+    try:
+        # BF16 starts took 395-425 s in run29b/run34; 480 s left too little margin for the first (cold) start.
+        proc, slog, ready = serve(name, cfg["model"], server_extra(cfg), port,
+                                  min(cfg["start_s"], 540 if lossless else 360),
+                                  cfg["env"], max_seqs=cfg["seqs"])
+        if not ready:
+            raise RuntimeError("server failed to start")
+        if cfg["flashinfer"]:
+            details["drafter"] = run36_drafter_audit(Path(slog.name).read_text(errors="replace"),
+                                                     ctxkv="CTXKV" in cfg["overlays"])
+        if not smoke:
+            ladder = (1,) if lossless else RUN36_LADDER
+            for c in reversed(ladder):
+                rc = sh(f"{run31_wave_command(port)} --conc {c} --temperature 0 --max-tokens 256 "
+                        f"--tag {name}_warmup_c{c}", timeout=60, check=False)
+                log(f"RUN36 WARMUP {tag} C={c} rc={rc}")
+                if rc:
+                    raise ValueError(f"C={c} warmup rc={rc}")
+
+            if lossless:
+                startup = Path(slog.name).read_text(errors="replace")
+                if ("FI_GDN_REPLAY enabled:" not in startup
+                        or ("FI_GDN_FUSED enabled:" in startup) != (tag != "L_ctrl")
+                        or "FI_DFL_WIDTH captured target graphs" not in startup
+                        or any(marker in startup for marker in ("FI_DFL_BODY=fp8 quantized", "FI_DFL_VOCAB active:",
+                                                                "FI_WQ ready", "FI_WQ dispatched"))):
+                    raise ValueError("BF16 startup audit: GDN, width, drafter, or K30 disagrees with recipe")
+            else:
+                details["audit"] = run32_audit(cfg, slog.name)
+
+            for c in ladder:
+                if left() - ARM_RESERVE_S - RUN25_CLEANUP_MIN * 60 <= 25:
+                    problems.append(f"time budget before JSONL wave C={c}")
+                    break
+                try:
+                    wave = points[f"greedy_c{c}"] = run32_wave(tag, port, "greedy", c, 0, scrape, keys, plan="run36")
+                    if not wave["valid"]:
+                        problems.append(f"invalid JSONL wave C={c}")
+                except stage_errors as exc:
+                    problems.append(f"JSONL wave C={c}: {exc}")
+            if basalt:
+                try:
+                    points["basalt"] = run36_basalt(name, port, struct_only=lossless)
+                except stage_errors as exc:
+                    problems.append(f"Basalt: {exc}")
+            if quality:
+                result = details["quality"] = run32_kl(
+                    tag, f"http://127.0.0.1:{port}", plan="run36",
+                    scope="teacher-forced prefill vs run25 BF16, with separate free-run decode checks")
+                if "error" in result:
+                    problems.append(f"KL: {result['error']}")
+            if lossless and tag != "L_ctrl":
+                struct = run35_struct_parity("run36_L_ctrl", name)
+                wave = run29b_wave_parity("run36_L_ctrl", name, compare_c32=False, wave_suffix="_greedy_c1")
+                details["parity"] = dict(struct=struct, greedy_c1=wave)
+                if struct["status"] != "PASS" or wave["status"] != "PASS":
+                    problems.append("strict greedy token parity failed")
+    except stage_errors as exc:
+        problems.append(str(exc))
+    finally:
+        if proc is not None:
+            killgroup(proc)
+        if slog is not None:
+            slog.close()
+        ARM_RESERVE_S = 0
+    return run36_report(tag, "FAIL" if problems else "PASS" if smoke else "OK", kind=kind, **details)
+
+
+def run36_rates(result):
+    rates = {}
+    for name, point in result.get("points", {}).items():
+        if name == "basalt":
+            rates.update({f"basalt_{fixture}": row["decode_tok_s"] for fixture, row in point["fixtures"].items()})
+        elif point["valid"]:
+            rates[name] = point["steady_tok_s"]
+    return rates
+
+
+def run36_compare(results):
+    before, after = (run36_rates(results[tag]) for tag in ("D0", "D0_end"))
+    baseline = {}
+    for name in before.keys() & after.keys():
+        mean = (before[name] + after[name]) / 2
+        spread = abs(before[name] - after[name])
+        baseline[name] = dict(first=before[name], last=after[name], mean=mean, spread_pct=100 * spread / mean)
+    paired = run36_rates(results["D0+FLASHINFER"])
+    all_scores = {}
+    for tag, result in results.items():
+        rates = run36_rates(result)
+        scores = {}
+        for name, rate in rates.items():
+            score = {}
+            if name in baseline:
+                ref = baseline[name]
+                delta = rate - ref["mean"]
+                spread = abs(ref["last"] - ref["first"])
+                score.update(pct_vs_d0_mean=100 * delta / ref["mean"],
+                             noise_flag="WITHIN-NOISE" if 0 < delta <= spread else None)
+            if tag == "D0+CTXKV" and name in paired:
+                score["pct_vs_flashinfer_control"] = 100 * (rate / paired[name] - 1)
+            if score:
+                scores[name] = score
+        all_scores[tag] = run36_report(f"{tag}_comparison", "OK" if scores else "UNAVAILABLE",
+                                       arm_status=result["status"], metrics=scores)
+    run36_report("D0_drift", "OK" if len(baseline) == 6 else "INCOMPLETE", metrics=baseline)
+    Path(RUN, "run36_comparison.json").write_text(json.dumps(dict(baseline=baseline, arms=all_scores),
+                                                            indent=2, sort_keys=True) + "\n")
+
+
+def run36_bf16(ctrl, lossless, gates, scrape, keys):
+    global local_model
+    tag = "L+MOEALIGN+CTXKV"
+    combo = gates["MOEALIGN"] and gates["CTXKV"]
+    reserve = 33 if combo else 25
+    ready = left() >= (RUN25_CLEANUP_MIN + reserve + 6) * 60
+    if ready:
+        ready = run34_gdn_gates(plan="run36", minimum=reserve)
+        run36_report("BF16_GDN", "PASS" if ready else "FAIL", kind="GATE")
+    else:
+        run36_report("BF16_GDN", "SKIP", kind="GATE", reason="time budget")
+    if ready:
+        local_model = ctrl["model"]
+        rc = download_local_model(*ctrl["download"], local_model,
+                                  timeout=min(720, left() - (RUN25_CLEANUP_MIN + (21 if combo else 14)) * 60))
+        ready = rc == 0
+        if rc == 75:
+            local_model = None
+        run36_report("bf16_checkpoint", "OK" if ready else "FAIL", rc=rc)
+    else:
+        run36_report("bf16_checkpoint", "SKIP", reason="GDN gates or time budget")
+    for base in (ctrl, lossless):
+        cfg = run36_config(base, base["tag"], lossless=True, basalt=True)
+        hold = (7 if combo else 0) + (7 if base["tag"] == "L_ctrl" else 0)
+        result = (run36_arm(cfg, scrape, keys, reserve=hold) if ready else
+                  run36_report(cfg["tag"], "SKIP", reason="BF16 checkpoint or valid L_ctrl unavailable"))
+        if base["tag"] == "L_ctrl":
+            ready = result["status"] == "OK"
+    if combo and ready:
+        run36_arm(run36_config(lossless, tag, "MOEALIGN", "CTXKV", lossless=True, basalt=True), scrape, keys)
+    else:
+        run36_report(tag, "SKIP", reason="MoE/ctxkv gate or valid L_ctrl unavailable")
+
+
+def run36_execute(configs):
+    global local_model
+    d0, ctrl, lossless = configs
+    gates = run36_kernel_gates()
+    bench = run_path(f"{FI}/fastbench.py")
+    scrape, keys = bench["scrape"], bench["SPEC"]
+    log(f"RUN36 BUDGET {DEADLINE_S / 60:g} min including setup and cleanup; BF16 follows both D0 measurements")
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    downloaded = False
+    if usable >= 26 * 60:
+        local_model = d0["model"]
+        rc = download_local_model(*d0["download"], local_model, timeout=min(720, usable - 21 * 60))
+        downloaded = rc == 0
+        if rc == 75:
+            local_model = None
+    run36_report("nvfp4_checkpoint", "OK" if downloaded else "SKIP", reason=None if downloaded else "download or budget")
+    prepared = downloaded and run31_k30_prepare(d0, report=run36_report)
+
+    if gates["CTXKV"] and prepared:
+        smoke = run36_config(d0, "ctxkv_engine", "CTXKV", smoke=True)
+        result = run36_arm(smoke, scrape, keys, reserve=2 * RUN36_D0_END_MIN)
+        gates["CTXKV"] = result["status"] == "PASS"
+    else:
+        gates["CTXKV"] = False
+        run36_report("ctxkv_engine", "SKIP", kind="GATE", reason="ctxkv kernel gate or D0 preparation")
+
+    enabled = tuple(name for name in RUN36_PATCHES if gates[name])
+    matrix = (
+        (run36_config(d0, "D0", basalt=True), True),
+        (run36_config(d0, "D0+HC", "HC", quality=True), gates["HC"]),
+        (run36_config(d0, "D0+MOEALIGN", "MOEALIGN"), gates["MOEALIGN"]),
+        (run36_config(d0, "D0+CTXKV", "CTXKV", force_flashinfer=True), gates["CTXKV"]),
+        (run36_config(d0, "D0+FLASHINFER", force_flashinfer=True), gates["CTXKV"]),
+        (run36_config(d0, "D0+ALL", *enabled, basalt=True, quality=True), bool(enabled)),
+        (run36_config(d0, "D0_end", basalt=True), True),
+    )
+    results = {}
+    for cfg, eligible in matrix:
+        tag = cfg["tag"]
+        if prepared and eligible:
+            reserve = 0 if tag == "D0_end" else RUN36_D0_END_MIN
+            if tag == "D0+CTXKV":
+                reserve += 5  # Preserve the matched FlashInfer control start.
+            results[tag] = run36_arm(cfg, scrape, keys, reserve=reserve)
+        else:
+            reason = "D0 preparation unavailable" if not prepared else "required gate failed or skipped"
+            results[tag] = run36_report(tag, "SKIP", reason=reason)
+    run36_compare(results)
+    if local_model:
+        drop_local_model(local_model, diagnostics=False)
+        local_model = None
+    run36_bf16(ctrl, lossless, gates, scrape, keys)
+
+
+def run37_report(tag, status, *, kind="RESULT", **details):
+    log(f"RUN37 {kind} {tag} {status} {json.dumps(details, sort_keys=True)}")
+    return dict(status=status, **details)
+
+
+def run37_rowmask_gate(output):
+    parity = re.findall(r"^(stock align|ALIGN1CTA): torch\.(int32|int64) replay parity passed: "
+                        r"bitwise=([1-9]\d*) .* numeric=([1-9]\d*) masked relL2 median=([\de.+-]+) "
+                        r"max=[\de.+-]+; D0 draft-route relL2 median=([\de.+-]+)", output, re.M)
+    # Measured servers keep FI_MOE_ALIGN1CTA=0, so only the stock-align cases gate A3. The script
+    # finishes both stock dtypes before its ALIGN1CTA section, whose lines are recorded as information only.
+    stock = [(align, dtype) for align, dtype, *_ in parity if align == "stock align"]
+    if len(stock) != 2 or set(stock) != {("stock align", "int32"), ("stock align", "int64")}:
+        raise ValueError("missing rowmask replay parity cases")
+    ratios = {}
+    for align, dtype, _, _, masked, d0 in parity:
+        masked, d0 = float(masked), float(d0)
+        if align == "stock align" and not 0 <= masked <= 3 * d0 < float("inf"):
+            raise ValueError(f"{dtype} masked relL2 exceeds 3x the D0 draft-route median")
+        ratios[f"{align} {dtype}"] = dict(masked=masked, d0=d0)
+    points = re.findall(r"^stock align pool36: kept=([348])/8 .* saved=(-?\d+\.\d+) us/layer$",
+                        output, re.M)
+    savings = {int(rows): float(saved) for rows, saved in points}
+    if len(points) != 3 or set(savings) != {3, 4, 8}:
+        raise ValueError("missing stock-align pool36 timing cases")
+    if min(savings[3], savings[4]) < 8 or savings[8] < -3:
+        raise ValueError(f"rowmask timing gate failed, us/layer saved={savings}")
+    return dict(saved_us_per_layer=savings, median_rel_l2=ratios)
+
+
+def run37_overlap_gate(output):
+    passes = re.findall(r"^PASS GPU GDN overlap C=(\d+) prefix=(True|False) graph=(True|False) "
+                        r"\(\d+ rounds\)$", output, re.M)
+    expected = {(str(c), prefix, graph) for c in (1, 8, 32)
+                for prefix in ("True", "False") for graph in ("True", "False")}
+    if len(passes) != 12 or set(passes) != expected:
+        raise ValueError(f"GDN overlap gate requires 12 distinct PASS cases, got {len(set(passes) & expected)}")
+    return dict(pass_lines=len(passes))
+
+
+def run37_gates():
+    gates = {}
+    for tag, needs, script, timeout, validate in (
+        ("rowmask", ("adapt", "rowmask", "align"), "test_moe_rowmask.py", 360, run37_rowmask_gate),
+        ("overlap", ("overlap",), "test_gdn_overlap_bits.py", 600, run37_overlap_gate),
+    ):
+        required = {RUN37_PATCHES[name] for name in needs}
+        if tag == "overlap":
+            required.add(GDN_FUSED)
+        name = f"run37_{tag}_gate"
+        reserve = (RUN25_CLEANUP_MIN + 15) * 60
+        if required - PATCHED or left() <= reserve:
+            result = run37_report(tag, "SKIP", kind="GATE", reason="required overlays or time budget",
+                                  missing=sorted(required - PATCHED))
+        else:
+            rc, output = run22_gate_log(name, f"cd {FI} && {PY} {script}", timeout, reserve_seconds=reserve)
+            try:
+                if rc and tag != "rowmask":
+                    raise ValueError(f"gate exited rc={rc}")
+                details = validate(output)
+                if rc:  # Only the ALIGN1CTA section can fail after both stock-align parity lines are printed.
+                    details["align1cta_section"] = f"failed rc={rc}; information only, unused by A3"
+                result = run37_report(tag, "PASS", kind="GATE", log=f"{name}.log", **details)
+            except ValueError as exc:
+                result = run37_report(tag, "FAIL", kind="GATE", log=f"{name}.log", reason=str(exc))
+        gates[tag] = result["status"] == "PASS"
+    return gates
+
+
+def run37_configs(d0, ctrl, lossless):
+    adapt, rowmask, overlap = (RUN37_PATCHES[key] for key in ("adapt", "rowmask", "overlap"))
+    a1 = dict(d0, env=dict(d0["env"], FI_DFL_ADAPT="1", FI_DFL_ADAPT_T="0.25"),
+              needs=[*d0["needs"], adapt], recipe=f"{d0['recipe']} + ADAPT")
+    a3 = dict(a1, env=dict(a1["env"], FI_MOE_ROWMASK="1"), needs=[*a1["needs"], rowmask],
+              recipe=f"{a1['recipe']} + ROWMASK")
+    c1 = dict(d0, env=dict(d0["env"], FI_DFL_WIDTH_MS=RUN37_WIDTH_MS, FI_DFL_WIDTH_FLOOR="calib"),
+              recipe=f"{d0['recipe']} + calibrated width cost table")
+    ov = dict(lossless, env=dict(lossless["env"], FI_GDN_OVERLAP="1"), needs=[*lossless["needs"], overlap],
+              recipe=f"{lossless['recipe']} + overlap")
+    return {tag: dict(cfg, tag=tag) for tag, cfg in zip(
+        ("A0", "A1", "A3", "C1", "L_ctrl", "L", "L+OV"), (d0, a1, a3, c1, ctrl, lossless, ov))}
+
+
+def run37_audit(cfg, server_log):
+    startup = Path(server_log).read_text(errors="replace")
+    for flag, marker in (("FI_DFL_ADAPT", "FI_DFL_ADAPT stats"), ("FI_MOE_ROWMASK", "FI_MOE_ROWMASK active"),
+                         ("FI_GDN_OVERLAP", "FI_GDN_OVERLAP enabled")):
+        if (marker in startup) != (cfg["env"].get(flag) == "1"):
+            raise ValueError(f"{marker} disagrees with recipe")
+    if "FI_GDN_OVERLAP disabled" in startup:
+        raise ValueError("FI_GDN_OVERLAP disabled")
+    if not cfg["tag"].startswith("L"):
+        return run32_audit(cfg, server_log)
+    if ("FI_GDN_REPLAY enabled:" not in startup
+            or ("FI_GDN_FUSED enabled:" in startup) != (cfg["env"]["FI_GDN_FUSED"] == "1")
+            or "FI_DFL_WIDTH captured target graphs" not in startup
+            or any(marker in startup for marker in ("FI_DFL_BODY=fp8 quantized", "FI_DFL_VOCAB active:",
+                                                    "FI_WQ ready", "FI_WQ dispatched"))):
+        raise ValueError("BF16 startup audit: GDN, width, drafter, or K30 disagrees with recipe")
+    return dict(overlap=cfg["env"].get("FI_GDN_OVERLAP") == "1")
+
+
+def run37_basalt(name, port, *, sampled_only=False):
+    for ext in ("basalt.jsonl", "basalt_summary.json"):
+        Path(RUN, f"{name}.{ext}").unlink(missing_ok=True)
+    selection = " --sampled-only" if sampled_only else ""
+    fixtures = {"conv", "prose"} if sampled_only else {"conv", "prose", "struct"}
+    rc = sh(f"cd {FI} && {PY} basaltbench.py --url http://127.0.0.1:{port} --model qwen4 "
+            f"--fixture fixtures/basalt_bench.json --out {RUN} --tag {name}{selection}", timeout=240, check=False)
+    result = json.loads(Path(RUN, f"{name}.basalt_summary.json").read_text())
+    if (rc or not result["valid"] or result["n_requests"] != (12 if sampled_only else 14) or result["reported_pass"] != 2
+            or result["primary_seed"] != 0 or set(result["fixtures"]) != fixtures):
+        raise ValueError(f"incomplete Basalt benchmark rc={rc}")
+    for fixture in result["fixtures"].values():
+        if not fixture["spec"] or not 0 < fixture["decode_tok_s"] < float("inf"):
+            raise ValueError("Basalt missing speculative counters or decode timing")
+        fixture["ms_per_round"] = 1000 * fixture["decode_s"] / fixture["spec"]["spec_steps"]
+    for fixture in ("conv", "prose"):
+        spread = result["seed_spread"][fixture]
+        if (set(spread["by_seed"]) != {"0", "1", "2"} or not 0 < spread["mean"] < float("inf")
+                or not 0 <= spread["stdev"] < float("inf")):
+            raise ValueError(f"Basalt {fixture} missing pass-2 seed rates")
+    sampled_rounds = {"conv": {}, "prose": {}}
+    with Path(RUN, f"{name}.basalt.jsonl").open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["pass_number"] == 2 and row["id"] in sampled_rounds:
+                if not row["spec"] or not 0 < row["decode_s"] < float("inf"):
+                    raise ValueError(f"Basalt {row['id']} seed {row['seed']} missing decode or round timing")
+                sampled_rounds[row["id"]][str(row["seed"])] = 1000 * row["decode_s"] / row["spec"]["spec_steps"]
+    for fixture, by_seed in sampled_rounds.items():
+        if set(by_seed) != {"0", "1", "2"}:
+            raise ValueError(f"Basalt {fixture} missing pass-2 round timings")
+        result["seed_spread"][fixture].update(ms_per_round_by_seed=by_seed, mean_ms_per_round=mean(by_seed.values()))
+    return result
+
+
+def run37_arm(cfg, attempt, scrape, keys, *, reserve):
+    global ARM_RESERVE_S
+    tag, port = cfg["tag"], 8237
+    name = f"run37_{tag}_{attempt}"
+    label = f"{tag}_{attempt}"
+    bf16 = tag.startswith("L")
+    ladder = (1, 8, 32) if bf16 or (attempt == 1 and tag in ("A0", "A3")) else (1, 8)
+    minimum, maximum = (8, 12) if bf16 else (4, 10)
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    missing = sorted(set(cfg["needs"]) - PATCHED)
+    if missing or usable < (minimum + reserve) * 60:
+        return run37_report(label, "SKIP", reason="required overlays or time budget", missing=missing)
+    ARM_RESERVE_S = max(reserve * 60, usable - maximum * 60) + 30
+    proc = slog = None
+    points, problems = {}, []
+    details = dict(recipe=cfg["recipe"], points=points, problems=problems)
+    try:
+        proc, slog, ready = serve(name, cfg["model"], server_extra(cfg), port,
+                                  min(cfg["start_s"], 540 if bf16 else 360), cfg["env"], max_seqs=cfg["seqs"])
+        if not ready:
+            raise RuntimeError("server failed to start")
+        # 2048 C=1 tokens force at least 256 verify rounds at width <= 7, so ADAPT can log before measuring.
+        for c in reversed((1, 8, 32) if bf16 else (1, 8)):
+            rc = sh(f"{run31_wave_command(port)} --conc {c} --temperature 0 "
+                    f"--max-tokens {2048 if c == 1 else 256} --tag {name}_warmup_c{c}", timeout=60, check=False)
+            log(f"RUN37 WARMUP {label} C={c} rc={rc}")
+            if rc:
+                raise ValueError(f"C={c} warmup rc={rc}")
+        try:
+            details["audit"] = run37_audit(cfg, slog.name)
+        except (OSError, ValueError) as exc:
+            details["audit_failed"] = True
+            raise ValueError(f"startup audit: {exc}") from exc
+
+        if not bf16:
+            points["basalt"] = run37_basalt(name, port)
+        for c in ladder:
+            wave = points[f"greedy_c{c}"] = run32_wave(label, port, "greedy", c, 0, scrape, keys, plan="run37")
+            if not wave["valid"]:
+                problems.append(f"invalid JSONL wave C={c}")
+            if c == 1 and bf16 and tag != "L_ctrl":
+                parity = details["parity"] = run29b_wave_parity(
+                    "run37_L_ctrl_1", name, compare_c32=False, wave_suffix="_greedy_c1")
+                if parity["status"] != "PASS":
+                    problems.append("strict C=1 JSONL token parity failed")
+        if attempt == 1 and tag in ("A3", "C1"):
+            quality = details["quality"] = run32_kl(
+                label, f"http://127.0.0.1:{port}", plan="run37",
+                scope="teacher-forced prefill vs run25 BF16; free-run decode checks reported separately")
+            if "error" in quality:
+                problems.append(f"KL: {quality['error']}")
+        if bf16:
+            # A disabled path that only appears when the server is exercised invalidates the run too.
+            if "FI_GDN_OVERLAP disabled" in Path(slog.name).read_text(errors="replace"):
+                details["audit_failed"] = True
+                problems.append("FI_GDN_OVERLAP disabled during measurement")
+        elif cfg["env"].get("FI_DFL_ADAPT") == "1":
+            stats = re.findall(r"FI_DFL_ADAPT stats [^\n]+", Path(slog.name).read_text(errors="replace"))
+            details["adapt_stats"] = dict(first=stats[0], last=stats[-1], lines=len(stats))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        problems.append(str(exc))
+    finally:
+        if proc is not None:
+            killgroup(proc)
+        if slog is not None:
+            slog.close()
+        ARM_RESERVE_S = 0
+    return run37_report(label, "FAIL" if problems else "OK", **details)
+
+
+def run37_run_matrix(order, configs, scrape, keys, blocked):
+    results = {}
+    for index, tag in enumerate(order):
+        runs = results.setdefault(tag, [])
+        attempt = len(runs) + 1
+        bf16 = order[0] == "L_ctrl"
+        reason = blocked.get(tag)
+        if reason is None and bf16 and index and results["L_ctrl"][0]["status"] != "OK":
+            reason = "valid BF16 L_ctrl unavailable"
+        if reason is None and runs and runs[0].get("audit_failed"):
+            reason = "first start failed its audit"
+        if reason:
+            result = run37_report(f"{tag}_{attempt}", "SKIP", reason=reason)
+        else:
+            # Leave room for the closing control, and for the first L after the BF16 reference.
+            reserve = (16 if index == 0 else 8) if bf16 else 4
+            result = run37_arm(configs[tag], attempt, scrape, keys, reserve=reserve if index < len(order) - 1 else 0)
+        runs.append(result)
+    return results
+
+
+def run37_rates(result):
+    if result["status"] != "OK":
+        return {}, {}
+    points = result["points"]
+    rates = {key: val["steady_tok_s"] for key, val in points.items() if key.startswith("greedy_")}
+    seed_sd = {}
+    if basalt := points.get("basalt"):
+        for key, spread in basalt["seed_spread"].items():
+            rates[key] = spread["mean"]
+            seed_sd[key] = spread["stdev"]
+        rates["struct"] = basalt["fixtures"]["struct"]["decode_tok_s"]
+    return rates, seed_sd
+
+
+def run37_compare(results, control, *, bf16=False):
+    series = {}
+    for tag, runs in results.items():
+        values = series[tag] = {}
+        for result in runs:
+            rates, seed_sd = run37_rates(result)
+            for key, rate in rates.items():
+                values.setdefault(key, []).append((rate, seed_sd.get(key, 0)))
+    baseline = series[control]
+    scores = {}
+    for tag, metrics in series.items():
+        scores[tag] = {}
+        for key, samples in metrics.items():
+            expected = 1 if tag == "L_ctrl" or (not bf16 and key == "greedy_c32") else 2
+            values, sds = zip(*samples)
+            point = scores[tag][key] = dict(runs=list(values), n=len(values), expected=expected)
+            if len(values) != expected:
+                continue
+            avg = point["mean"] = mean(values)
+            refs = baseline.get(key, [])
+            if key in ("conv", "prose"):
+                point["seed_sd_by_run"] = list(sds)
+            needed = 1 if not bf16 and key == "greedy_c32" else 2
+            if len(refs) != needed:
+                continue
+            ref_values, ref_sds = zip(*refs)
+            ref_avg = mean(ref_values)
+            point["pct_vs_control_mean"] = 100 * (avg - ref_avg) / ref_avg
+            spread = abs(ref_values[0] - ref_values[1]) if len(ref_values) == 2 else None
+            seed_sd = max(*sds, *ref_sds)
+            point.update(control_mean=ref_avg, control_spread=spread,
+                         seed_sd=seed_sd if key in ("conv", "prose") else None,
+                         noise_flag=("UNAVAILABLE" if spread is None else
+                                     "WITHIN-NOISE" if abs(avg - ref_avg) <= max(spread, seed_sd) else None))
+        run37_report(tag, "OK" if all(run["status"] == "OK" for run in results[tag]) else "INCOMPLETE",
+                     kind="COMPARISON", control=control, metrics=scores[tag])
+    return scores
+
+
+def run37_decisions(nvfp4, scores, bf16_scores):
+    a3 = scores["A3"]
+    quality = nvfp4["A3"][0].get("quality", {})
+    checks, round_savings = {}, {}
+    for fixture in ("conv", "prose"):
+        point = a3.get(fixture, {})
+        delta = point.get("pct_vs_control_mean")
+        checks[f"{fixture}_gain_above_noise"] = None if delta is None else delta > 0 and not point["noise_flag"]
+
+        def round_ms(tag):
+            return [run["points"]["basalt"]["seed_spread"][fixture]["mean_ms_per_round"]
+                    for run in nvfp4[tag] if run["status"] == "OK"]
+
+        a1_ms, a3_ms = round_ms("A1"), round_ms("A3")
+        saved = mean(a1_ms) - mean(a3_ms) if len(a1_ms) == len(a3_ms) == 2 else None
+        round_savings[fixture] = saved
+        checks[f"{fixture}_saves_0_3_ms_vs_A1"] = None if saved is None else saved >= 0.3
+    for key in ("struct", "greedy_c8", "greedy_c32"):
+        delta = a3.get(key, {}).get("pct_vs_control_mean")
+        checks[f"{key}_regression_at_most_2pct"] = None if delta is None else delta >= -2
+    kl = quality.get("mean_kl_nats")
+    checks["kl_no_worse_than_archived_d0_range"] = None if kl is None else kl <= RUN37_KL_CEILING
+    status = "NO-GO" if False in checks.values() else "INCOMPLETE" if None in checks.values() else "GO"
+    a3_verdict = run37_report("A3", status, kind="DECISION", checks=checks, mean_kl_nats=kl,
+                              ms_per_round_saved_vs_A1=round_savings, archived_d0_kl=RUN37_D0_KL,
+                              kl_ceiling=RUN37_KL_CEILING)
+    ov = bf16_scores["L+OV"].get("greedy_c32", {})
+    delta = ov.get("pct_vs_control_mean")
+    status = "INCOMPLETE" if delta is None else "GO" if delta > 0 and not ov["noise_flag"] else "NO-GO"
+    return {"A3": a3_verdict, "L+OV": run37_report("L+OV", status, kind="DECISION", greedy_c32=ov)}
+
+
+def run37_execute(configs):
+    global local_model
+    gates = run37_gates()
+    bench = run_path(f"{FI}/fastbench.py")
+    scrape, keys = bench["scrape"], bench["SPEC"]
+    d0, ctrl, _ = configs
+    log(f"RUN37 BUDGET {DEADLINE_S / 60:g} min including setup and cleanup; BF16 entry requires 35 min left")
+    ready = False
+    if left() > (RUN25_CLEANUP_MIN + 8) * 60:
+        local_model = d0["model"]
+        rc = download_local_model(*d0["download"], local_model, timeout=min(720, left() - (RUN25_CLEANUP_MIN + 8) * 60))
+        if rc == 75:
+            local_model = None
+        ready = rc == 0
+    run37_report("nvfp4_checkpoint", "OK" if ready else "SKIP")
+    ready = ready and run31_k30_prepare(d0, report=run37_report)
+    arms = run37_configs(*configs)
+    blocked = {} if ready else dict.fromkeys(RUN37_NVFP4_ORDER, "NVFP4 checkpoint or K30 unavailable")
+    if not gates["rowmask"]:
+        blocked.setdefault("A3", "rowmask GPU gate did not pass")
+    nvfp4 = run37_run_matrix(RUN37_NVFP4_ORDER, arms, scrape, keys, blocked)
+    scores = run37_compare(nvfp4, "A0")
+    if local_model:
+        drop_local_model(local_model, diagnostics=False)
+        local_model = None
+
+    reason = None
+    if left() < 35 * 60:
+        reason = "under 35 minutes left"
+    elif not run34_gdn_gates(plan="run37", minimum=26):
+        reason = "BF16 replay/fused gate unavailable"
+    else:
+        local_model = ctrl["model"]
+        rc = download_local_model(*ctrl["download"], local_model,
+                                  timeout=min(720, left() - (RUN25_CLEANUP_MIN + 24) * 60))
+        if rc == 75:
+            local_model = None
+        if rc:
+            reason = f"BF16 checkpoint rc={rc}"
+    run37_report("bf16_checkpoint", "SKIP" if reason else "OK", reason=reason)
+    blocked = dict.fromkeys(RUN37_BF16_ORDER, reason) if reason else {}
+    if not gates["overlap"]:
+        blocked.setdefault("L+OV", "GDN overlap GPU gate did not pass")
+    bf16 = run37_run_matrix(RUN37_BF16_ORDER, arms, scrape, keys, blocked)
+    bf16_scores = run37_compare(bf16, "L", bf16=True)
+    verdicts = run37_decisions(nvfp4, scores, bf16_scores)
+    Path(RUN, "run37_comparison.json").write_text(json.dumps(
+        dict(gates=gates, nvfp4=scores, bf16=bf16_scores, verdicts=verdicts,
+             attempts=dict(nvfp4=nvfp4, bf16=bf16)), indent=2, sort_keys=True) + "\n")
+
+
+def run38_report(tag, status, *, kind="RESULT", **details):
+    log(f"RUN38 {kind} {tag} {status} {json.dumps(details, sort_keys=True)}")
+    return dict(status=status, **details)
+
+
+def run38_gates():
+    traces = " ".join(f"{FI}/routes/{name}" for name in RUN33_TRACES)
+    specs = (
+        ("CTXKV", (RUN36_PATCHES["CTXKV"][1],), f"{PY} -u test_dflash_ctxkv.py", 360),
+        ("overlap", (RUN37_PATCHES["overlap"], GDN_FUSED), f"{PY} test_gdn_overlap_bits.py", 600),
+        ("HC", (RUN36_PATCHES["HC"][1],), f"{PY} test_hc_triton120.py", 240),
+        ("MOEALIGN", (RUN36_PATCHES["MOEALIGN"][1],),
+         f"{PY} test_moe_align1cta_output.py --trace {traces} && {PY} test_moe_align1cta.py", 360),
+    )
+    gates = {}
+    reserve = (RUN25_CLEANUP_MIN + 25) * 60
+    for tag, patches, command, timeout in specs:
+        missing = sorted(set(patches) - PATCHED)
+        if missing or left() <= reserve:
+            result = run38_report(tag, "SKIP", kind="GATE", reason="required overlays or time budget",
+                                  missing=missing)
+        else:
+            name = f"run38_{tag.lower()}_gate"
+            rc, output = run22_gate_log(name, f"cd {FI} && {command}", timeout, reserve_seconds=reserve)
+            try:
+                if rc:
+                    raise ValueError(f"gate exited rc={rc}")
+                details = run37_overlap_gate(output) if tag == "overlap" else {}
+                result = run38_report(tag, "PASS", kind="GATE", log=f"{name}.log", **details)
+            except ValueError as exc:
+                result = run38_report(tag, "FAIL", kind="GATE", log=f"{name}.log", reason=str(exc))
+        gates[tag] = result
+    return gates
+
+
+def run38_configs(d0, ctrl, lossless):
+    width = dict(d0, env=dict(d0["env"], FI_DFL_WIDTH_MS=RUN37_WIDTH_MS, FI_DFL_WIDTH_FLOOR="calib"),
+                 recipe=f"{d0['recipe']} + HC + MOEALIGN + calibrated width cost table")
+    ov = dict(lossless, tag="L+OVs", env=dict(lossless["env"], FI_GDN_OVERLAP="1", FI_GDN_OVERLAP_MAX_REQS="4"),
+              needs=[*lossless["needs"], RUN37_PATCHES["overlap"]], recipe=f"{lossless['recipe']} + overlap <=4")
+    return {
+        "B0": run36_config(d0, "B0"),
+        "N1": run36_config(width, "N1", "HC", "MOEALIGN"),
+        "X1": run36_config(dict(width, recipe=f"{width['recipe']} + CTXKV"), "X1", "HC", "MOEALIGN", "CTXKV"),
+        "L_ctrl": ctrl, "L": lossless, "L+OVs": ov,
+    }
+
+
+def run38_audit(cfg, server_log):
+    audit = run37_audit(cfg, server_log)
+    startup = Path(server_log).read_text(errors="replace")
+    # Compare the worker's startup seed and floor to this arm's recipe.
+    width_marker = "FI_DFL_WIDTH cost table"
+    observed_widths = set(re.findall(rf"{width_marker}[^\r\n]*", startup))
+    expected_widths = set()
+    if (width_ms := cfg["env"].get("FI_DFL_WIDTH_MS")) is not None:
+        width = list(map(float, width_ms.split(",")))
+        floor = cfg["env"].get("FI_DFL_WIDTH_FLOOR", "bf16").strip()
+        marker = f"{width_marker} floor={floor} round_ms={width}"
+        expected_widths.add(marker)
+        audit["FI_DFL_WIDTH_MS"] = marker
+    if observed_widths != expected_widths:
+        raise ValueError(f"{width_marker} disagrees with recipe: "
+                         f"expected {sorted(expected_widths)}, observed {sorted(observed_widths)}")
+    for flag, marker in (
+        ("FI_HC_TRITON120", "FI_HC_TRITON120 dispatched"),
+        ("FI_MOE_ALIGN1CTA", "FI_MOE_ALIGN1CTA dispatched"),
+        ("FI_DFL_CTXKV", "FI_DFL_CTXKV fused qknorm_rope_kv_insert"),
+        ("FI_GDN_OVERLAP_MAX_REQS", "FI_GDN_OVERLAP max_reqs=4"),
+    ):
+        enabled = cfg["env"].get(flag, "0") != "0"
+        present = marker in startup
+        if flag == "FI_GDN_OVERLAP_MAX_REQS":
+            caps = re.findall(r"FI_GDN_OVERLAP max_reqs=(\d+)\b", startup)
+            present = caps == ["4"]
+            if caps and not present:
+                raise ValueError(f"unexpected FI_GDN_OVERLAP caps: {caps}")
+        if present != enabled:
+            raise ValueError(f"{marker} disagrees with recipe")
+        if enabled:
+            audit[flag] = marker
+    if cfg["env"].get("FI_DFL_CTXKV") == "1":
+        audit["drafter"] = run36_drafter_audit(startup, ctxkv=True)
+    return audit
+
+
+def run38_wave(label, port, c, scrape, keys, *, plan="run38"):
+    wave = run32_wave(label, port, "greedy", c, 0, scrape, keys, plan=plan)
+    if c > 1 and wave["valid"] and wave.get("accept_len"):
+        wave["ms_per_round"] = 1000 * wave["accept_len"] * c / wave["steady_tok_s"]
+    if not wave["valid"] or not 0 < wave.get("ms_per_round", 0) < float("inf"):
+        wave["valid"] = False
+    return wave
+
+
+def run38_arm(cfg, attempt, scrape, keys, *, reserve=0):
+    global ARM_RESERVE_S
+    tag, port = cfg["tag"], 8238
+    label = f"{tag}_{attempt}"
+    name = f"run38_{label}"
+    bf16 = tag.startswith("L")
+    ladder = RUN36_LADDER if bf16 else RUN34_LADDER
+    minimum = RUN38_BF16_ARM_MIN if bf16 else RUN38_NVFP4_ARM_MIN
+    maximum = 12 if bf16 else 9
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    missing = sorted(set(cfg["needs"]) - PATCHED)
+    if missing or usable < (minimum + reserve) * 60:
+        return run38_report(label, "SKIP", reason="required overlays or time budget", missing=missing)
+    ARM_RESERVE_S = max(reserve * 60, usable - maximum * 60) + 30
+    proc = slog = None
+    points, problems = {}, []
+    details = dict(recipe=cfg["recipe"], points=points, problems=problems)
+    stage_errors = (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError)
+    try:
+        proc, slog, ready = serve(name, cfg["model"], server_extra(cfg), port,
+                                  min(cfg["start_s"], 540 if bf16 else 360),
+                                  cfg["env"], max_seqs=cfg["seqs"])
+        if not ready:
+            raise RuntimeError("server failed to start")
+        for c in reversed(ladder):
+            rc = sh(f"{run31_wave_command(port)} --conc {c} --temperature 0 --max-tokens 256 "
+                    f"--tag {name}_warmup_c{c}", timeout=60, check=False)
+            if rc:
+                raise ValueError(f"C={c} warmup rc={rc}")
+        try:
+            details["audit"] = run38_audit(cfg, slog.name)
+        except (OSError, ValueError) as exc:
+            details["audit_failed"] = True
+            raise ValueError(f"startup audit: {exc}") from exc
+
+        for c in ladder:
+            try:
+                wave = points[f"greedy_c{c}"] = run38_wave(label, port, c, scrape, keys)
+                if not wave["valid"]:
+                    problems.append(f"invalid JSONL wave or round timing C={c}")
+            except stage_errors as exc:
+                problems.append(f"JSONL wave C={c}: {exc}")
+        if not bf16:
+            try:
+                points["basalt"] = run37_basalt(name, port)
+            except stage_errors as exc:
+                problems.append(f"Basalt: {exc}")
+        if (tag, attempt) in RUN38_QUALITY:
+            quality = details["quality"] = run32_kl(
+                label, f"http://127.0.0.1:{port}", plan="run38",
+                scope="teacher-forced prefill vs run25 BF16; free-run decode checks reported separately")
+            if "error" in quality:
+                problems.append(f"KL: {quality['error']}")
+        if bf16 and (tag, attempt) != ("L_ctrl", 1):
+            parity = details["parity"] = run29b_wave_parity(
+                "run38_L_ctrl_1", name, compare_c32=False, wave_suffix="_greedy_c1")
+            if parity["status"] != "PASS":
+                problems.append("strict C=1 JSONL token parity failed")
+        if bf16 and "FI_GDN_OVERLAP disabled" in Path(slog.name).read_text(errors="replace"):
+            details["audit_failed"] = True
+            problems.append("FI_GDN_OVERLAP disabled during measurement")
+    except stage_errors as exc:
+        problems.append(str(exc))
+    finally:
+        if proc is not None:
+            killgroup(proc)
+        if slog is not None:
+            slog.close()
+        ARM_RESERVE_S = 0
+    return run38_report(label, "FAIL" if problems else "OK", **details)
+
+
+def run38_run_matrix(order, configs, scrape, keys, blocked):
+    results = {}
+    bf16 = order[0] == "L_ctrl"
+    for index, tag in enumerate(order):
+        runs = results.setdefault(tag, [])
+        attempt = len(runs) + 1
+        reason = blocked.get(tag)
+        if not reason and bf16 and index and results["L_ctrl"][0]["status"] != "OK":
+            reason = "valid first L_ctrl unavailable for parity"
+        if not reason and runs and runs[0].get("audit_failed"):
+            reason = "first start failed its audit"
+        if reason:
+            result = run38_report(f"{tag}_{attempt}", "SKIP", reason=reason)
+        else:
+            if bf16:
+                reserve = RUN38_BF16_ARM_MIN if index < len(order) - 1 else 0
+            else:
+                reserve = sum(next_tag not in blocked for next_tag in order[index + 1:]) * RUN38_NVFP4_ARM_MIN
+            result = run38_arm(configs[tag], attempt, scrape, keys, reserve=reserve)
+        runs.append(result)
+    return results
+
+
+def run38_measurements(result, *, control=False):
+    metrics = {}
+    # Quality is an independent measurement. A failed KL can leave valid speed data.
+    # The closing L_ctrl parity is a determinism probe (C=1 greedy is not run-to-run stable). Its speed stays a valid control, so a mismatch there must not void every BF16 comparison.
+    if (result.get("audit_failed") or "audit" not in result
+            or (not control and result.get("parity", {}).get("status") not in (None, "PASS"))):
+        return metrics
+    points = result["points"]
+    for key, point in points.items():
+        if key.startswith("greedy_") and point["valid"]:
+            metrics[key] = dict(tok_s=point["steady_tok_s"], whole_tok_s=point["whole_tok_s"],
+                                ms_per_round=point["ms_per_round"], accept_len=point["accept_len"])
+    if basalt := points.get("basalt"):
+        for key, spread in basalt["seed_spread"].items():
+            metrics[key] = dict(tok_s=spread["mean"], ms_per_round=spread["mean_ms_per_round"],
+                                tok_s_seed_sd=spread["stdev"],
+                                ms_per_round_seed_sd=stdev(spread["ms_per_round_by_seed"].values()))
+        if struct := basalt["fixtures"].get("struct"):
+            metrics["struct"] = dict(tok_s=struct["decode_tok_s"], ms_per_round=struct["ms_per_round"])
+    if (quality := result.get("quality")) and "error" not in quality:
+        metrics["quality"] = {key: quality[key] for key in ("mean_kl_nats", "top1_agreement_pct")}
+    return metrics
+
+
+def run38_compare(results, control, candidate, expected, *, points=None, report=None):
+    series = {}
+    for tag, arms in results.items():
+        by_point = series[tag] = {}
+        for result in arms:
+            for key, measurement in run38_measurements(result, control=tag == control).items():
+                by_point.setdefault(key, []).append(measurement)
+    comparison = {}
+    base, other = series[control], series[candidate]
+    if points is None:
+        points = {f"greedy_c{c}" for c in (RUN34_LADDER if control == "B0" else RUN36_LADDER)}
+        if control == "B0":
+            points.update(("conv", "prose", "struct", "quality"))
+    for key in sorted(points):
+        refs, samples = base.get(key, []), other.get(key, [])
+        candidate_n = 1 if key == "quality" else expected
+        point = comparison[key] = dict(control_runs=refs, candidate_runs=samples, metrics={})
+        if len(refs) != 2 or len(samples) != candidate_n:
+            point["status"] = "INCOMPLETE"
+            continue
+        point["status"] = "OK"
+        for metric in samples[0]:
+            if metric.endswith("_seed_sd"):
+                continue
+            ref_values = [sample[metric] for sample in refs]
+            base_mean = mean(ref_values)
+            candidate_mean = mean(sample[metric] for sample in samples)
+            spread = abs(ref_values[1] - ref_values[0])
+            delta = candidate_mean - base_mean
+            gain = -delta if metric in ("ms_per_round", "mean_kl_nats") else delta
+            # A loss inside the B0-B0 spread is noise, as in run37. NEGATIVE means worse beyond it.
+            flag = "WITHIN-NOISE" if abs(gain) <= spread else "ABOVE-NOISE" if gain > 0 else "NEGATIVE"
+            point["metrics"][metric] = dict(control_mean=base_mean, candidate_mean=candidate_mean,
+                                            control_spread=spread, delta=delta, noise_flag=flag)
+            if base_mean:
+                point["metrics"][metric]["pct_vs_control_mean"] = 100 * delta / base_mean
+    status = "OK" if all(p["status"] == "OK" for p in comparison.values()) else "INCOMPLETE"
+    if report is None:
+        run38_report(candidate, status, kind="COMPARISON", control=control, points=comparison)
+    else:
+        report("paired_timing", status, control=control, candidate=candidate, points=comparison)
+    return comparison
+
+
+def run38_download(cfg, reserve):
+    global local_model
+    available = left() - (RUN25_CLEANUP_MIN + reserve) * 60
+    if available <= 0:
+        return "time budget"
+    local_model = cfg["model"]
+    rc = download_local_model(*cfg["download"], local_model, timeout=min(720, available))
+    if rc == 75:
+        local_model = None
+    return f"checkpoint rc={rc}" if rc else None
+
+
+def run38_execute(configs):
+    global local_model
+    log(f"RUN38 BUDGET {DEADLINE_S / 60:g} min including setup and cleanup; "
+        f"X1 entry >= {RUN38_X1_MIN} min, BF16 entry >= {RUN38_BF16_MIN} min")
+    gates = run38_gates()
+    bench = run_path(f"{FI}/fastbench.py")
+    scrape, keys = bench["scrape"], bench["SPEC"]
+    d0, ctrl, _ = configs
+    reason = run38_download(d0, reserve=25)
+    run38_report("nvfp4_checkpoint", "SKIP" if reason else "OK", reason=reason)
+    if not reason and not run31_k30_prepare(d0, report=run38_report):
+        reason = "K30 unavailable"
+    arms = run38_configs(*configs)
+    blocked = dict.fromkeys(RUN38_NVFP4_ORDER, reason) if reason else {}
+    if any(gates[tag]["status"] != "PASS" for tag in ("HC", "MOEALIGN")):
+        blocked.setdefault("N1", "HC or MOEALIGN GPU gate did not pass")
+    nvfp4 = run38_run_matrix(RUN38_NVFP4_ORDER, arms, scrape, keys, blocked)
+    x1_reason = blocked.get("N1")
+    if not x1_reason and gates["CTXKV"]["status"] != "PASS":
+        x1_reason = "CTXKV GPU gate did not pass"
+    if not x1_reason and left() < RUN38_X1_MIN * 60:
+        x1_reason = f"under {RUN38_X1_MIN} minutes left"
+    nvfp4["X1"] = [run38_report("X1_1", "SKIP", reason=x1_reason) if x1_reason else
+                   run38_arm(arms["X1"], 1, scrape, keys)]
+    nvfp4_scores = run38_compare(nvfp4, "B0", "N1", 2)
+    # Save the primary B0/N1 result before the BF16 phase, which can fail or hit the deadline.
+    Path(RUN, "run38_comparison.json").write_text(json.dumps(
+        dict(gates=gates, nvfp4=nvfp4_scores, bf16=None, attempts=dict(nvfp4=nvfp4, bf16=None)),
+        indent=2, sort_keys=True) + "\n")
+    if local_model:
+        drop_local_model(local_model, diagnostics=False)
+        local_model = None
+
+    if left() < RUN38_BF16_MIN * 60:
+        reason = f"under {RUN38_BF16_MIN} minutes left"
+    elif not run34_gdn_gates(plan="run38", minimum=26):
+        reason = "BF16 replay/fused gate unavailable"
+    else:
+        reason = run38_download(ctrl, reserve=28)
+    run38_report("bf16_checkpoint", "SKIP" if reason else "OK", reason=reason)
+    blocked = dict.fromkeys(RUN38_BF16_ORDER, reason) if reason else {}
+    if gates["overlap"]["status"] != "PASS":
+        blocked.setdefault("L+OVs", "GDN overlap GPU gate did not pass")
+    bf16 = run38_run_matrix(RUN38_BF16_ORDER, arms, scrape, keys, blocked)
+    bf16_scores = {tag: run38_compare(bf16, "L_ctrl", tag, expected)
+                   for tag, expected in (("L", 1), ("L+OVs", 2))}
+    Path(RUN, "run38_comparison.json").write_text(json.dumps(
+        dict(gates=gates, nvfp4=nvfp4_scores, bf16=bf16_scores, attempts=dict(nvfp4=nvfp4, bf16=bf16)),
+        indent=2, sort_keys=True) + "\n")
+
+
+def run39_report(tag, status, **details):
+    row = dict(status=status, **details)
+    path = Path(RUN, "run39_status.jsonl")
+    with path.open("a") as stream:
+        stream.write(json.dumps(dict(stage=tag, **row), sort_keys=True, allow_nan=False) + "\n")
+    log(f"RUN39 RESULT {tag} {status} {json.dumps(details, sort_keys=True)}")
+    return row
+
+
+@contextmanager
+def run39_budget(minutes, *, reserve=0):
+    global ARM_RESERVE_S
+    prior = ARM_RESERVE_S
+    usable = left() - RUN25_CLEANUP_MIN * 60
+    ARM_RESERVE_S = max(prior, reserve * 60, usable - minutes * 60) + 30
+    try:
+        yield
+    finally:
+        ARM_RESERVE_S = prior
+
+
+@contextmanager
+def run39_server(cfg, label, *, start_limit=330, flags=None, eager=False):
+    env = cfg["env"] | (flags or {})
+    extra = server_extra(cfg)
+    if eager:
+        extra.append("--enforce-eager")
+    proc, slog, ready = serve(f"run39_{label}", cfg["model"], extra, 8239, start_limit, env, max_seqs=1)
+    try:
+        if not ready:
+            raise RuntimeError(f"{label} server failed to start")
+        yield "http://127.0.0.1:8239", slog.name
+    finally:
+        killgroup(proc)
+        slog.close()
+
+
+def run39_client(mode, url, options="", *, timeout=120):
+    rc = sh(f"cd {FI} && {PY} run39_requests.py {mode} --url {url} "
+            f"--fixture fixtures/basalt_bench.json {options}", timeout=timeout, check=False)
+    if rc:
+        raise RuntimeError(f"run39 {mode} client rc={rc}")
+
+
+def run39_a(cfg):
+    rounds = Path(RUN, "run39_rounds.jsonl")
+    requests = Path(RUN, "run39_requests.jsonl")
+    probes = Path(RUN, "run39_branches.jsonl")
+    alt_raw = Path(RUN, "run39_branches_raw.jsonl")
+    replay_cmd = f"cd {FI} && {PY} run39_replay.py {rounds} {requests}"
+    for path in (rounds, requests, probes, alt_raw):
+        path.unlink(missing_ok=True)
+    try:
+        with run39_budget(10, reserve=20):
+            with run39_server(cfg, "A", flags={"FI_RUN39_ROUNDS": str(rounds)}) as (url, slog):
+                run39_client("observe", url, f"--model {quote(cfg['model'])} --out {requests}", timeout=180)
+                audit = run38_audit(cfg, slog)
+            report = Path(RUN, "run39_replay.json")
+            sh(f"{replay_cmd} --out {report}", timeout=90)
+            summary = json.loads(report.read_text())
+            if set(summary) != {"conv", "prose"} or any(p["seeds"] != [0, 1, 2] for p in summary.values()):
+                raise ValueError("incomplete six-request Phase A capture")
+            run39_report("A", "OK", config="N1", audit=audit, result=report.name,
+                         rounds={key: p["rounds"] for key, p in summary.items()})
+    except Exception as exc:  # noqa: BLE001 (a phase must never abort later phases)
+        run39_report("A", "FAIL", reason=str(exc))
+        return
+
+    if left() < 43 * 60:
+        run39_report("A_eager", "SKIP", reason="under 43 minutes left")
+        return
+    # Independent prefix-prefill diagnostic for up to eight alternative nodes.
+    # Disable the drafter and width dispatch, which requires FULL target graphs.
+    eager = dict(cfg, spec=None, env=dict(cfg["env"], FI_DFL_WIDTH="0", FI_DFL_VOCAB="0", FI_DFL_BODY="0"))
+    try:
+        with run39_budget(5, reserve=37):
+            with run39_server(eager, "A_eager", eager=True, start_limit=175,
+                              flags={"FI_RUN39_ALT": str(alt_raw)}) as (url, _):
+                run39_client("branches", url, f"--rounds {rounds} --requests {requests} "
+                            f"--alt-raw {alt_raw} --out {probes}", timeout=65)
+            if probes.is_file():
+                report = Path(RUN, "run39_replay_eager.json")
+                sh(f"{replay_cmd} --alternatives {probes} --out {report}", timeout=45)
+                run39_report("A_eager", "OK", result=report.name, count=len(probes.read_text().splitlines()))
+            else:
+                run39_report("A_eager", "SKIP", reason="no eligible alternative prefixes")
+    except Exception as exc:  # noqa: BLE001 (a phase must never abort later phases)
+        run39_report("A_eager", "FAIL", reason=str(exc))
+
+
+def run39_direct_kl(control, variant, *, plan="run39"):
+    harness = run_path(f"{FI}/qualbench.py")
+    kl = harness["kl_estimate"]
+
+    def rows(label):
+        path = Path(RUN, f"qual_{plan}_{label}", "cmp.jsonl")
+        return {row["id"]: row["positions"] for line in path.open() if not (row := json.loads(line))["error"]}
+
+    ref, candidate = rows(control), rows(variant)
+    if ref.keys() != candidate.keys() or len(ref) != 50:
+        raise ValueError("paired KL prompt mismatch")
+    values = []
+    for key, positions in ref.items():
+        for a, b in zip(positions, candidate[key], strict=True):
+            if a["ref_token_id"] != b["ref_token_id"] or a["position"] != b["position"]:
+                raise ValueError("paired KL teacher token mismatch")
+            tops = [{int(token): lp for token, lp in x["candidate_top_logprobs"].items()} for x in (a, b)]
+            values.append(kl(*tops, a["ref_token_id"], b["candidate_ref_token_logprob"]))
+    if len(values) != 7154:
+        raise ValueError("paired KL position count mismatch")
+    return mean(values)
+
+
+def run39_b(cfg):
+    weights = Path(f"{MODEL}-run39-hc-gate")
+    cli = (f"cd {FI} && PYTHONPATH={FI}/vm OPENBLAS_NUM_THREADS=1 FI_HC_TRITON120=1 "
+           "HF_XET_HIGH_PERFORMANCE=1 HF_XET_CHUNK_CACHE_SIZE_BYTES=0 "
+           f"{PY} run39_hc_gate.py --weights {weights}")
+    drift = {}
+    drift_path = Path(RUN, "run39_hc_drift.jsonl")
+    try:
+        with run39_budget(9, reserve=24):
+            if sh(f"{cli} --prepare Qwen/Qwen4-35B-A3B {MODEL_REV}", timeout=420, check=False):
+                raise RuntimeError("BF16 HC gate shards unavailable")
+            require_gpu_free(limit=20)
+            if sh(f"{cli} --model {quote(cfg['model'])} --out {drift_path}",
+                  timeout=110, check=False):
+                raise RuntimeError("HC drift gate did not complete")
+            drift = json.loads(drift_path.with_suffix(".summary.json").read_text())
+        run39_report("B_drift", "OK", historical_arm_e=0.086, mixing_gate=0.08, measurements=drift)
+    except Exception as exc:  # noqa: BLE001 (a phase must never abort later phases)
+        run39_report("B_drift", "FAIL", reason=str(exc))
+    finally:
+        if weights.exists():
+            drop_local_model(str(weights), diagnostics=False)
+
+    control = None
+    for i, mode in enumerate(("off", "int8", "e4m3")):
+        label = f"B_{mode}"
+        if left() < (8 + (2 - i) * 5) * 60:
+            run39_report(label, "SKIP", reason="insufficient time for full 50-prompt arm")
+            continue
+        try:
+            with run39_budget(9, reserve=(2 - i) * 5):
+                with run39_server(cfg, label, flags={"FI_RUN39_HC": mode}) as (url, slog):
+                    quality = run32_kl(label, url, plan="run39", teacher_distributions=True,
+                                       scope="teacher-forced BF16 reference prefixes; free-run decode reported separately")
+                    if "error" in quality:
+                        raise ValueError(quality["error"])
+                    run38_audit(cfg, slog)
+                    active = re.findall(r"FI_RUN39_HC (\w+) matrices=(\d+)", Path(slog).read_text())
+                    if active != ([] if mode == "off" else [(mode, "162")]):
+                        raise ValueError(f"unexpected HC load audit {active}")
+            if mode == "off":
+                control = quality
+            try:
+                direct = run39_direct_kl("B_off", label) if mode != "off" and control else None
+            except Exception as exc:  # noqa: BLE001 (keep the arm's own KL if the paired estimate fails)
+                direct = dict(error=str(exc)[:300])
+            delta = quality["mean_kl_nats"] - control["mean_kl_nats"] if control else None
+            run39_report(label, "OK" if control else "INCOMPLETE", config="N1", quality=quality,
+                         kl_n1_to_candidate_nats=direct, bf16_kl_delta_vs_n1_nats=delta,
+                         drift=drift.get(mode))
+        except Exception as exc:  # noqa: BLE001 (a phase must never abort later phases)
+            run39_report(label, "FAIL", reason=str(exc), drift=drift.get(mode))
+
+
+def run39_c(cfg):
+    if left() < 16 * 60:
+        run39_report("C", "SKIP", reason="under 16 minutes left")
+        return
+    routes = Path(RUN, "run39_routes.jsonl")
+    output = Path(RUN, "run39_marlin.jsonl")
+    routes.unlink(missing_ok=True)
+    output.unlink(missing_ok=True)
+    try:
+        with run39_budget(15):
+            with run39_server(cfg, "C_routes", flags={"FI_RUN39_ROUTES": str(routes)}) as (url, slog):
+                run39_client("routes", url, timeout=65)
+                run38_audit(cfg, slog)
+            rows = [json.loads(line) for line in routes.read_text().splitlines()]
+            widths = {row["rows"] for row in rows if row["requests"] == 1 and row["rows"] == row["padded_rows"]}
+            if widths != {2, 4, 6, 8}:
+                raise ValueError(f"missing exact physical widths, observed {sorted(widths)}")
+            run39_report("C_routes", "OK", config="N1 with forced verify width", widths=sorted(widths))
+            require_gpu_free(limit=25)
+            rc = sh(f"cd {FI} && PYTHONPATH={FI}/vm FI_MOE_ALIGN1CTA=1 {PY} run39_marlin.py "
+                    f"--model {quote(cfg['model'])} --routes {routes} --out {output}", timeout=480, check=False)
+            data = [json.loads(line) for line in output.read_text().splitlines()]
+            labels = run_path(f"{FI}/run39_marlin.py")["configs"]
+            expected = {(m, p, c) for m in widths for p in ("gate_up", "down") for c in labels()}
+            observed = {(row["M"], row["projection"], row["config"]) for row in data}
+            run39_report("C", "OK" if not rc and expected == observed and len(data) == len(expected) else "PARTIAL",
+                         config="N1 Marlin NVFP4 isolated GEMMs", rc=rc, result=output.name,
+                         configs_measured=sum(row["status"] == "OK" for row in data), rows_written=len(data))
+    except Exception as exc:  # noqa: BLE001 (a phase must never abort later phases)
+        run39_report("C", "FAIL", reason=str(exc))
+
+
+def run39_execute(configs):
+    global local_model
+    log(f"RUN39 BUDGET {DEADLINE_S / 60:g} min including setup and cleanup")
+    d0, _, _ = configs
+    n1 = run38_configs(*configs)["N1"]
+    missing = (set(n1["needs"]) | {"patch_vllm_run39"}) - PATCHED
+    if missing:
+        raise RuntimeError(f"N1 or run39 instrumentation unavailable: {sorted(missing)}")
+    reason = run38_download(d0, reserve=26)
+    if reason or not run31_k30_prepare(d0, report=run39_report):
+        raise RuntimeError(reason or "K30 unavailable")
+    cfg = run38_configs(*configs)["N1"]
+    run39_a(cfg)
+    run39_b(cfg)
+    run39_c(cfg)
+    if local_model:
+        drop_local_model(local_model, diagnostics=False)
+        local_model = None
+
+
+RUN40_LADDER = (1, 8, 32)
+RUN40_ORDER = (("N1", 1), ("INT8", 1), ("INT8", 2), ("N1", 2))
+RUN40_KL_LIMIT = 0.002
+
+
+def run40_report(tag, status, **details):
+    row = dict(stage=tag, status=status, **details)
+    encoded = json.dumps(row, sort_keys=True, allow_nan=False)
+    with Path(RUN, "run40_status.jsonl").open("a") as stream:
+        stream.write(encoded + "\n")
+    log(f"RUN40 RESULT {tag} {status} {encoded}")
+    return row
+
+
+@contextmanager
+def run40_server(cfg, label, *, seqs, start_limit):
+    port = 8240
+    proc, slog, ready = serve(f"run40_{label}", cfg["model"], server_extra(cfg), port,
+                              start_limit, cfg["env"], max_seqs=seqs)
+    try:
+        if not ready:
+            raise RuntimeError(f"{label} server failed to start")
+        yield port, slog.name
+    finally:
+        try:
+            killgroup(proc)
+        finally:
+            slog.close()
+
+
+def run40_audit(cfg, server_log):
+    enabled = cfg["env"]["FI_HC_INT8G64"] == "1"
+    startup = Path(server_log).read_text(errors="replace")
+    packed = re.findall(r"FI_HC_INT8G64 packed mixers=(\d+) matrices=(\d+)", startup)
+    dispatched = "FI_HC_INT8G64 dispatched" in startup
+    if packed != ([("81", "162")] if enabled else []) or dispatched != enabled:
+        raise ValueError(f"packed HC audit: packed={packed}, dispatched={dispatched}")
+    # The candidate intercepts all HC rows before N1's BF16 large-M dispatch.
+    legacy = dict(cfg, env=dict(cfg["env"], FI_HC_TRITON120="0")) if enabled else cfg
+    return dict(run38_audit(legacy, server_log), packed_hc_matrices=162 if enabled else 0)
+
+
+def run40_hc_phase(cfg, phase, timeout, reserve):
+    tag = f"hc_{phase}"
+    path = Path(RUN, f"run40_{tag}.jsonl")
+    summary = path.with_suffix(".summary.json")
+    try:
+        summary.unlink(missing_ok=True)
+        with run39_budget(timeout / 60 + 0.5, reserve=reserve):
+            require_gpu_free(limit=15)
+            rc = sh(f"cd {FI} && PYTHONPATH={FI}/vm OPENBLAS_NUM_THREADS=1 FI_HC_TRITON120=1 "
+                    f"{PY} run40_hc_gate.py {phase} --model {quote(cfg['model'])} --out {path}",
+                    timeout=timeout, check=False)
+        report = json.loads(summary.read_text()) if summary.exists() else {}
+        return run40_report(tag, "PASS" if not rc and report.get("passes") else "FAIL",
+                            rc=rc, rows=path.name, summary=report)
+    except Exception as exc:  # Keep later reports and packaging available after a phase failure.
+        return run40_report(tag, "FAIL", reason=str(exc), rows=path.name)
+
+
+def run40_quality(arms):
+    results = {}
+    for arm, reserve in (("N1", 17), ("INT8", 14)):
+        label = f"kl_{arm}"
+        cfg = arms[arm]
+        try:
+            with run39_budget(4.5, reserve=reserve):
+                with run40_server(cfg, label, seqs=1, start_limit=180) as (port, slog):
+                    result = run32_kl(
+                        label, f"http://127.0.0.1:{port}", plan="run40", teacher_distributions=True,
+                        scope="teacher-forced BF16 reference prefixes; free-run decode reported separately",
+                    )
+                    if "error" in result:
+                        raise ValueError(result["error"])
+                    audit = run40_audit(cfg, slog)
+                run40_report(label, "OK", quality=result, audit=audit)
+                results[arm] = result
+        except Exception as exc:
+            run40_report(label, "FAIL", reason=str(exc))
+    if len(results) != 2:
+        return run40_report("kl_gate", "INCOMPLETE", reason="a same-session 50-prompt arm is missing")
+    try:
+        delta = results["INT8"]["mean_kl_nats"] - results["N1"]["mean_kl_nats"]
+        paired = run39_direct_kl("kl_N1", "kl_INT8", plan="run40")
+        passed = 0 <= paired < float("inf") and delta <= RUN40_KL_LIMIT
+        return run40_report("kl_gate", "PASS" if passed else "FAIL",
+                            bf16_kl_delta_vs_n1_nats=delta, max_kl_increase_nats=RUN40_KL_LIMIT,
+                            paired_n1_to_int8_kl_nats=paired, quality=results)
+    except Exception as exc:
+        return run40_report("kl_gate", "FAIL", reason=str(exc), quality=results)
+
+
+def run40_speed(cfg, label, scrape, keys, reserve):
+    points, problems = {}, []
+    details = dict(recipe=cfg["recipe"], points=points, problems=problems)
+    if left() < (RUN25_CLEANUP_MIN + reserve + 2) * 60:
+        return run40_report(label, "SKIP", reason="insufficient time for the measured arm")
+    try:
+        with run39_budget(6, reserve=reserve):
+            with run40_server(cfg, label, seqs=cfg["seqs"], start_limit=220) as (port, slog):
+                for c in reversed(RUN40_LADDER):
+                    sh(f"{run31_wave_command(port)} --conc {c} --temperature 0 --max-tokens 256 "
+                       f"--tag run40_{label}_warmup_c{c}", timeout=60)
+                details["audit"] = run40_audit(cfg, slog)
+                for c in RUN40_LADDER:
+                    key = f"greedy_c{c}"
+                    try:
+                        wave = points[key] = run38_wave(label, port, c, scrape, keys, plan="run40")
+                        run40_report(f"{label}_{key}", "OK" if wave["valid"] else "FAIL", point=wave)
+                        if not wave["valid"]:
+                            problems.append(f"C={c} invalid steady or round timing")
+                    except Exception as exc:
+                        problems.append(f"C={c}: {exc}")
+                        run40_report(f"{label}_{key}", "FAIL", reason=str(exc))
+                try:
+                    points["basalt"] = run37_basalt(f"run40_{label}", port, sampled_only=True)
+                    run40_report(f"{label}_basalt", "OK", seeds=points["basalt"]["seed_spread"])
+                except Exception as exc:
+                    problems.append(f"Basalt: {exc}")
+                    run40_report(f"{label}_basalt", "FAIL", reason=str(exc))
+    except Exception as exc:
+        problems.append(str(exc))
+    return run40_report(label, "FAIL" if problems else "OK", **details)
+
+
+def run40_execute(configs):
+    log(f"RUN40 BUDGET {DEADLINE_S / 60:g} min including setup and cleanup")
+    d0 = configs[0]
+    n1 = run38_configs(*configs)["N1"]
+    missing = (set(n1["needs"]) | {"patch_vllm_run40"}) - PATCHED
+    if missing:
+        raise RuntimeError(f"N1 or run40 overlay unavailable: {sorted(missing)}")
+    reason = run38_download(d0, reserve=25)
+    run40_report("nvfp4_checkpoint", "FAIL" if reason else "OK", reason=reason)
+    if reason or not run31_k30_prepare(d0, report=run40_report):
+        raise RuntimeError("Run40 checkpoint or K30 preparation failed")
+    n1 = run38_configs(*configs)["N1"]
+    n1["env"]["FI_HC_INT8G64"] = "0"
+    candidate = dict(n1, tag="INT8", env=dict(n1["env"], FI_HC_INT8G64="1"),
+                     recipe=f"{n1['recipe']} + INT8 group-64 HC")
+    arms = {"N1": n1, "INT8": candidate}
+
+    # About 40 cold Triton variants (M buckets x split-K x N x BF16/INT8) compile in parity.
+    parity = run40_hc_phase(n1, "parity", timeout=360, reserve=21)
+    drift = run40_hc_phase(n1, "drift", timeout=95, reserve=19)
+    quality = run40_quality(arms)
+    failed = [gate["stage"] for gate in (parity, drift, quality) if gate["status"] != "PASS"]
+    bench = run_path(f"{FI}/fastbench.py")
+    results = {tag: [] for tag in arms}
+    for i, (tag, attempt) in enumerate(RUN40_ORDER):
+        label = f"{tag}_{attempt}"
+        result = (run40_report(label, "SKIP", gates=failed) if failed else
+                  run40_speed(arms[tag], label, bench["scrape"], bench["SPEC"],
+                              reserve=0.75 + 3.25 * (len(RUN40_ORDER) - 1 - i)))
+        results[tag].append(result)
+    points = {"conv", "prose", *(f"greedy_c{c}" for c in RUN40_LADDER)}
+    comparison = run38_compare(results, "N1", "INT8", 2, points=points, report=run40_report)
+    Path(RUN, "run40_comparison.json").write_text(json.dumps(comparison, indent=2, allow_nan=False) + "\n")
+    if failed:
+        micro = run40_report("hc_micro", "SKIP", gates=failed)
+    else:
+        micro = run40_hc_phase(n1, "micro", timeout=150, reserve=0)  # vLLM import + CuTe M=32 compile
+    complete = micro["status"] == "PASS" and all(p["status"] == "OK" for p in comparison.values())
+    run40_report("job", "OK" if complete else "INCOMPLETE", failed_gates=failed)
 
 
 def run33_result(tag, status, **details):
@@ -2765,7 +4397,7 @@ def run31_execute(configs):
 
 
 def run31_prune(limit_mb=250, *, plan="RUN31"):
-    """Keep results.tgz small for download: drop raw Nsight reports first (CSV.gz stay)."""
+    """Keep results.tgz small for hunt3's download: drop raw Nsight reports first (CSV.gz stay)."""
     files = [p for p in Path(RUN).rglob("*") if p.is_file()]
     total = sum(p.stat().st_size for p in files)
     log(f"{plan} SIZE runs/ {total / 2**20:.1f} MiB before packaging")
@@ -3280,18 +4912,70 @@ try:
                           FI_HC_QUANT="off", FI_HC_FUSE="0", VLLM_BATCH_INVARIANT="0",
                           FI_PROFILE_RANGES="", FI_RUN31_ROUTES="")
         os.environ.pop("FI_K31_CUBIN", None)
-    elif RUN34:
+    elif RUN40:
+        required_files = {
+            "fixtures/ninfer_jsonl.json", "fixtures/basalt_bench.json", "concbench.py", "fastbench.py",
+            "basaltbench.py", "qualbench.py", "qual_ref_bf16.jsonl.gz", "draft_vocab_65536.txt",
+            "fi_k30.py", "fi_wq_skinny.cu", "fi_moe_align1cta.py", "patch_vllm_run40.py",
+            "run40_hc_int8g64.py", "run40_hc_gate.py", "run39_hc_quant.py", "run39_hc_gate.py",
+            "vm/test_k30.py", "hc_reference.py", "engine/kernels/fi_k30.py",
+        }
+        if missing := required_files - FILES.keys():  # noqa: F821 (build_launcher.py)
+            raise RuntimeError(f"run40 launcher missing {sorted(missing)}")
+        Path(FI, "qual_ref_bf16.jsonl").write_bytes(gzip.decompress(Path(FI, "qual_ref_bf16.jsonl.gz").read_bytes()))
+        os.environ.update(FI_K30="0", FI_K31="0", FI_K32_HC="0", FI_K32_QSA="0", FI_HC_QUANT="off",
+                          FI_HC_FUSE="0", FI_HC_INT8G64="0", VLLM_BATCH_INVARIANT="0",
+                          **{flag: "0" for flag, _ in RUN36_PATCHES.values()})
+        for flag in ("FI_GDN_OVERLAP_MAX_REQS", "FI_K31_CUBIN"):
+            os.environ.pop(flag, None)
+    elif RUN39:
+        required_files = {
+            "fixtures/basalt_bench.json", "qualbench.py", "qual_ref_bf16.jsonl.gz",
+            "draft_vocab_65536.txt", "fi_k30.py", "fi_wq_skinny.cu", "fi_moe_align1cta.py",
+            "patch_vllm_run39.py", "run39_capture.py", "run39_hc_quant.py", "run39_hc_gate.py",
+            "run39_marlin.py", "run39_replay.py", "run39_requests.py", "vm/test_k30.py", "vm/test_k31.py",
+            "hc_reference.py", "engine/kernels/fi_k31.py", "engine/kernels/fi_k30.py",
+        }
+        if missing := required_files - FILES.keys():  # noqa: F821 (build_launcher.py)
+            raise RuntimeError(f"run39 launcher missing {sorted(missing)}")
+        Path(FI, "qual_ref_bf16.jsonl").write_bytes(gzip.decompress(Path(FI, "qual_ref_bf16.jsonl.gz").read_bytes()))
+        os.environ.update(FI_K30="0", FI_K31="0", FI_K32_HC="0", FI_K32_QSA="0", FI_HC_QUANT="off",
+                          FI_HC_FUSE="0", VLLM_BATCH_INVARIANT="0",
+                          **{flag: "0" for flag, _ in RUN36_PATCHES.values()})
+        for flag in ("FI_RUN39_ROUNDS", "FI_RUN39_ALT", "FI_RUN39_ROUTES", "FI_RUN39_HC",
+                     "FI_GDN_OVERLAP_MAX_REQS", "FI_K31_CUBIN"):
+            os.environ.pop(flag, None)
+    elif RUN34 or RUN35 or RUN36 or RUN37 or RUN38:
         required_files = {"fixtures/ninfer_jsonl.json", "concbench.py", "fastbench.py", "prompts_smoke.jsonl",
                           "qualbench.py", "qual_ref_bf16.jsonl.gz", "draft_vocab_65536.txt",
                           "test_gdn_fused_bits.py", "test_gdn_replay_bits.py", "fi_gdn_fused.py",
                           "fi_k30.py", "fi_wq_skinny.cu", f"{K30}.py", f"{GDN_FUSED}.py",
                           "patch_vllm_gdn_replay.py", "patch_vllm_dflash.py", "patch_vllm_dflash_head.py",
                           "patch_vllm_dflash_body.py", "patch_vllm_dflash_vocab.py", "patch_vllm_dflash_width.py"}
+        if RUN35 or RUN36 or RUN37 or RUN38:
+            required_files.update(("basaltbench.py", "fixtures/basalt_bench.json"))
+        if RUN37:
+            required_files.update({"test_moe_rowmask.py", "test_gdn_overlap_bits.py", "test_moe_align1cta_output.py",
+                                   "fi_moe_align1cta.py", *(f"{patch}.py" for patch in RUN37_PATCHES.values())})
+        if RUN38:
+            required_files.update({"test_gdn_overlap_bits.py", f"{RUN37_PATCHES['overlap']}.py"})
+        if RUN36 or RUN38:
+            required_files.update({"test_hc_triton120.py", "test_moe_align1cta_output.py", "test_moe_align1cta.py",
+                                   "test_dflash_ctxkv.py", "fi_moe_align1cta.py",
+                                   *(f"{patch}.py" for _, patch in RUN36_PATCHES.values()),
+                                   *(f"routes/{name}.gz" for name in RUN33_TRACES)})
         if missing := required_files - FILES.keys():  # noqa: F821 (injected by build_launcher.py)
-            raise RuntimeError(f"run34 launcher missing {sorted(missing)}")
+            raise RuntimeError(f"{PLAN} launcher missing {sorted(missing)}")
         Path(FI, "qual_ref_bf16.jsonl").write_bytes(gzip.decompress(Path(FI, "qual_ref_bf16.jsonl.gz").read_bytes()))
         os.environ.update(FI_K30="0", FI_K31="0", FI_K32_HC="0", FI_K32_QSA="0",
                           FI_HC_QUANT="off", FI_HC_FUSE="0")
+        if RUN36 or RUN38:
+            for name in RUN33_TRACES:
+                Path(FI, "routes", name).write_bytes(gzip.decompress(Path(FI, "routes", f"{name}.gz").read_bytes()))
+            os.environ.update({flag: "0" for flag, _ in RUN36_PATCHES.values()})
+            os.environ["VLLM_BATCH_INVARIANT"] = "0"
+        if RUN38:
+            os.environ.pop("FI_GDN_OVERLAP_MAX_REQS", None)
     elif RUN32:
         required_files = {"fixtures/ninfer_jsonl.json", "concbench.py", "fastbench.py", "prompts_smoke.jsonl",
                           "qualbench.py", "qual_ref_bf16.jsonl.gz", "draft_vocab_65536.txt",
@@ -3370,6 +5054,8 @@ try:
         raise RuntimeError("preflight: need >=140 GB disk")
 
     # 1. pinned install
+    if RUN36 or RUN37 or RUN38 or RUN39 or RUN40:
+        ARM_RESERVE_S = max(0, left() - (RUN25_CLEANUP_MIN + (11 if RUN40 else 23)) * 60)
     sh("pip -q install uv", timeout=300)
     sh("uv --version", check=False)
     sh(f"cd {FI} && (test -x .venv/bin/python || uv venv --python 3.12 .venv) && "
@@ -3402,7 +5088,13 @@ try:
         log(f"PATCH {pf}: {'OK' if rc == 0 else f'FAILED rc={rc}'}")
         if rc == 0:
             PATCHED.add(pf[:-3])
-    if PLAN != "run13e":
+    if RUN36 or RUN37 or RUN38 or RUN39 or RUN40:
+        ARM_RESERVE_S = 0
+        # Run36 skips check_tiny_model, which is where `flashinfer download-kernels` runs. Without the
+        # cubin and JIT-cache wheels a fresh G4 VM logs "FlashInfer kernels are disabled",
+        # so the FlashInfer drafter cannot start and D0 loses the FlashInfer sampler used in run 34.
+        sh(f"cd {FI} && PATH={FI}/.venv/bin:$PATH flashinfer download-kernels", timeout=120 if RUN40 else 600, check=False)
+    if PLAN != "run13e" and not (RUN36 or RUN37 or RUN38 or RUN39 or RUN40):
         bw_cmd = f"{PY} {FI}/bwtest.py"
         if RUN31:
             bw_cmd += f" > {RUN}/run31_bandwidth.json && cat {RUN}/run31_bandwidth.json"
@@ -3412,9 +5104,9 @@ try:
             check_tiny_model()
 
     # 3. pinned download + completeness check
-    bf16_ready = not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34)
+    bf16_ready = not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40)
     marker = f"{MODEL}/.complete_{MODEL_REV}"
-    if not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34) and not os.path.exists(marker):
+    if not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40) and not os.path.exists(marker):
         t = time.time()
         repo = "Qwen/Qwen4-35B-A3B"
         if LOCAL_MODELS:
@@ -3433,7 +5125,7 @@ try:
             if missing:
                 raise RuntimeError(f"download incomplete: {missing[:5]}")
             open(marker, "w").write("ok"); log(f"download done in {time.time()-t:.0f}s")
-    if not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34):
+    if not (RUN29_FAMILY or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40):
         sh(f"du -sh {MODEL}; free -g; df -h /content", check=False)
 
     # 4. configs (nospec repeated last = determinism baseline + order check). Strict BF16 forced on every config.
@@ -3445,7 +5137,7 @@ try:
         return c
     DH = "nvfp4" if IS_A100 else "fp8"  # A100 has no FP8 math: use the weight-only FP4 path there
     BI = {"VLLM_BATCH_INVARIANT": "1"}
-    if LOSSY_C1 or RUN22 or RUN27 or RUN29_FAMILY or RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or PLAN in (
+    if LOSSY_C1 or RUN22 or RUN27 or RUN29_FAMILY or RUN30 or RUN31 or RUN32 or RUN33 or RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40 or PLAN in (
             "run15", "run16", "run17", "run19", "run20", "run21"):
         DFP, WP, HP = "patch_vllm_dflash", "patch_vllm_dflash_width", "patch_vllm_dflash_head"
         D16 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
@@ -3486,6 +5178,24 @@ try:
                 run31_prune(plan="RUN33")
             except OSError as error:
                 log("RUN33 PRUNE failed:", error)
+        CONFIGS = []
+    elif RUN40:
+        run40_execute(run35_configs(local_target(*NVFP4), dfl()))
+        CONFIGS = []
+    elif RUN39:
+        run39_execute(run35_configs(local_target(*NVFP4), dfl()))
+        CONFIGS = []
+    elif RUN38:
+        run38_execute(run35_configs(local_target(*NVFP4), dfl()))
+        CONFIGS = []
+    elif RUN37:
+        run37_execute(run35_configs(local_target(*NVFP4), dfl()))
+        CONFIGS = []
+    elif RUN36:
+        run36_execute(run35_configs(local_target(*NVFP4), dfl()))
+        CONFIGS = []
+    elif RUN35:
+        run35_execute(run35_configs(local_target(*NVFP4), dfl()))
         CONFIGS = []
     elif RUN34:
         run34_execute(run34_configs(local_target(*NVFP4), dfl()))
@@ -4528,6 +6238,18 @@ except BaseException as e:  # noqa: BLE001  (log everything, including SystemExi
     if RUN33:
         run33_result("job", "FAIL", reason=repr(e)[:400])
         log("RUN33 E2E VERDICT INCOMPLETE - job aborted")
+    if RUN40:
+        run40_report("job", "FAIL", reason=repr(e)[:400])
+    if RUN39:
+        run39_report("job", "FAIL", reason=repr(e)[:400])
+    if RUN38:
+        run38_report("job", "FAIL", reason=repr(e)[:400])
+    if RUN37:
+        run37_report("job", "FAIL", reason=repr(e)[:400])
+    if RUN36:
+        run36_report("job", "FAIL", reason=repr(e)[:400])
+    if RUN35:
+        run35_result("job", "FAIL", reason=repr(e)[:400])
     if RUN34:
         run34_result("job", "FAIL", reason=repr(e)[:400])
         log('RUN34 BEST {"arm": null, "reason": "job aborted"}')
@@ -4540,7 +6262,7 @@ finally:
     if PLAN != "run13e":
         subprocess.run("pkill -9 -f 'vllm serve|EngineCore|VLLM::|nvidia-smi dmon'", shell=True)
     if local_model:
-        drop_local_model(local_model, diagnostics=not RUN34)
+        drop_local_model(local_model, diagnostics=not (RUN34 or RUN35 or RUN36 or RUN37 or RUN38 or RUN39 or RUN40))
     if ((LOSSY_C1 or RUN27) and bf16_ready) or (RUN30 and Path(MODEL).exists()):
         drop_local_model(MODEL)
     # 5b. from-spec PyTorch reference vs vLLM greedy tokens (validates our model spec; reference for our kernels)

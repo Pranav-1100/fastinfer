@@ -1,6 +1,6 @@
 """Embed bench files + the engine source into a VM script so it runs as one blocking Colab cell."""
-import base64, gzip, io, sys, tarfile
-import os
+import base64, gzip, io, os, sys, tarfile
+from pathlib import Path
 src, dst = sys.argv[1], sys.argv[2]
 plan = sys.argv[3] if len(sys.argv) > 3 else None  # optional: bake FI_PLAN into this launcher
 names = ["fastbench.py", "prompts_smoke.jsonl", "bwtest.py", "baseline_kernels.py", "fi_ref.py"]
@@ -19,6 +19,14 @@ if "patch_vllm_k30.py" in files:
     for name in ("fi_k30.py", "fi_wq_skinny.cu"):
         with open(f"engine/kernels/{name}", "rb") as source:
             files[name] = base64.b64encode(source.read()).decode()
+if plan in ("run39", "run40"):
+    helpers = ["vm/test_k30.py", "engine/kernels/fi_k30.py", "reference/kernel32/hc_reference.py"]
+    if plan == "run39":
+        helpers += ["vm/test_k31.py", "engine/kernels/fi_k31.py"]
+    for name in helpers:
+        with open(name, "rb") as source:
+            key = "hc_reference.py" if name.endswith("/hc_reference.py") else name
+            files[key] = base64.b64encode(source.read()).decode()
 if "patch_vllm_k31.py" in files:
     names = ["engine/kernels/fi_k31.py", "engine/kernels/fi_moe_k31.cu", "vm/test_k31.py"]
     for name in names:
@@ -28,11 +36,6 @@ if "patch_vllm_k31.py" in files:
     # the installer from vm/ and the loader from engine/kernels/.
     files["fi_k31.py"] = files["engine/kernels/fi_k31.py"]
     files["vm/patch_vllm_k31.py"] = files["patch_vllm_k31.py"]
-    if plan == "run33":
-        for arm in ("best_combo", "d_gdn_fused"):
-            name = f"run31_{arm}.routes.jsonl"
-            with open(f"out/run31_g4/runs/{name}", "rb") as source:
-                files[f"routes/{name}.gz"] = base64.b64encode(gzip.compress(source.read(), mtime=0)).decode()
 if "patch_vllm_k32.py" in files:
     for name in ("engine/kernels/fi_k30.py", "engine/kernels/fi_k32.py", "engine/kernels/fi_wq_skinny.cu",
                  "vm/test_k30.py", "vm/test_k32.py", "reference/kernel32/hc_reference.py"):
@@ -41,6 +44,16 @@ if "patch_vllm_k32.py" in files:
 if "patch_vllm_gdn_fused.py" in files and "fi_gdn_fused.py" not in files:
     with open("engine/kernels/fi_gdn_fused.py", "rb") as source:
         files["fi_gdn_fused.py"] = base64.b64encode(source.read()).decode()
+if "patch_vllm_moe_align1cta.py" in files:
+    with open("engine/kernels/fi_moe_align1cta.py", "rb") as source:
+        files["fi_moe_align1cta.py"] = base64.b64encode(source.read()).decode()
+if plan in ("run33", "run36", "run38"):
+    trace_dir = Path(os.environ.get("FI_RUN31_TRACE_DIR", "out/run31_g4/runs"))
+    for arm in ("best_combo", "d_gdn_fused"):
+        path = trace_dir / f"run31_{arm}.routes.jsonl"
+        if not path.is_file():
+            sys.exit(f"{plan} requires {path.name}. Set FI_RUN31_TRACE_DIR to the run 31 trace directory.")
+        files[f"routes/{path.name}.gz"] = base64.b64encode(gzip.compress(path.read_bytes(), mtime=0)).decode()
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as t:
     import glob

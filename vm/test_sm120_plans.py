@@ -611,7 +611,8 @@ class ComposeTests(unittest.TestCase):
         patches = root / "vm"
         shutil.copytree(Path(__file__).resolve().parent, patches,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for name in ("fi_gdn_fused.py", "fi_k30.py", "fi_k32.py", "fi_k31.py"):
+        for name in ("fi_gdn_fused.py", "fi_k30.py", "fi_k32.py", "fi_k31.py",
+                     "fi_moe_align1cta.py"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / "engine/kernels" / name,
                             patches / name)
         if mutate:

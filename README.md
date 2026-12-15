@@ -3,20 +3,24 @@
 Fast serving of Qwen4-35B-A3B on one RTX PRO 6000 Blackwell (SM120), built on a pinned vLLM nightly (commit `32f238dfd`).
 Lossless first (original BF16 weights; at 1 user the output is token-checked against a BF16 control with stock kernels), then compressed tiers with measured quality cost.
 
-## Results (one RTX PRO 6000, one run per point)
+## Results (one RTX PRO 6000 Blackwell)
 
-NInfer's own JSONL benchmark (8,192 tokens per request), steady decode tok/s, both engines run by us on the same GPU. NInfer was run with its own `run_serve_concurrency.py` (commit dc60e8e, model artifact rev 007cddbf) and its 5090 config; its numbers are recorded in `vm/smoke_vllm.py`.
+NInfer's own JSONL benchmark uses 8,192 tokens per request. Rates are greedy, with T = 0.6 in parentheses. Perence reports whole-wave throughput. The other rows report steady decode.
 
-| users | fastinfer 4-bit (Marlin W4A16 experts + FP8 K30 dense layers, DFlash2; KL 0.084) | NInfer |
-|---|---|---|
-| 1 | 1,115 | 1,115 |
-| 8 | 4,538 | 4,185 |
-| 16 | 6,786 | 6,190 |
-| 32 | 9,420 | 8,715 |
+| NInfer's JSONL test, 8,192 tokens per request (tok/s) | 1 user | 8 users | 16 users | 32 users |
+| --- | --- | --- | --- | --- |
+| fastinfer 4-bit, best all-round (run 34, KL 0.084) | 1,115 (1,055) | 4,538 (4,158) | 6,786 (6,338) | 9,420 (8,692) |
+| fastinfer 4-bit, many-user tuned (runs 29, 29b and 31, KL 0.125) | 854 (824) | 3,927 (3,683) | 6,347 (6,068) | 9,240 (8,604) |
+| NInfer, same GPU | 1,115 (1,011) | 4,185 (4,047) | 6,190 (5,998) | 8,715 (8,508) |
+| Basalt v0.7.3, same GPU | 1,089 (1,164) | 4,176 (3,848) | 5,914 (5,205) | 7,058 (6,573) |
+| fastinfer, original BF16 weights | 539 | N/A | N/A | 5,396 |
+| Perence latest, same GPU (whole wave) | 850 | 1,361 | 2,702 | 3,522 |
 
-- Original BF16 weights, no compression: 5,396 tok/s at 32 users (output token-checked at 1 user; at 32 users batching is not bit-invariant).
-- Exact tier: 277.3 tok/s for one user, every token identical to batch-invariant plain greedy decoding on the same kernels (10 of 10 prompts).
-- Caveats: NInfer measures steady speed on its server, we measure it from streamed tokens. NInfer's greedy mode sets only temperature 0, so its non-thinking preset's presence penalty of 1.5 still applies; ours use none. Run-to-run spread is about 2-3%. KL is teacher-forced on a full prompt pass vs BF16 (the BF16 noise floor, a second BF16 setup scored the same way, is 0.028), so it checks the compressed weights, not the small-batch decode kernels, which have their own gates.
+- The original BF16 weights reached 5,396 tok/s at 32 users and matched the BF16 control at one user.
+- On the same 10 greedy prompts, the exact tier reached 277.3 tok/s at one user and stock vLLM reached 160.2 tok/s. The exact tier matched batch-invariant plain decoding on the same kernels for every token.
+- The three 16-user runs measured 6,786, 6,723 and 6,743 tok/s.
+
+See [RESULTS.md](RESULTS.md) for the Perence comparisons and follow-up experiments, and the [fastinfer research story](https://yajurlabs.com/research/fastinfer) for methodology.
 
 ## Layout
 
@@ -39,6 +43,12 @@ Linux, nvcc 12.9+ (for `sm_120a`), PyTorch with CUDA, the pinned vLLM nightly, a
 
 CPU gates (`python3 vm/test_k30.py --cpu`, `vm/test_k31.py --cpu`) check patch anchors against a vLLM source checkout at `ref_repos/vllm` (commit `32f238dfd`); clone it there first. `qwen4_tensors.json` is the model's tensor name/shape list used by the gates.
 
-Some harness plans (for example run28, run33) and their tests (`vm/test_run32.py`, `vm/test_run33.py`, `vm/test_run34.py`) need inputs or launchers from earlier runs that are not in this repo; they are kept as a record.
+The smoke harness accepts `run26` through `run40`, including `run29b`. Some plans require earlier run artifacts. To package runs 33, 36 or 38, set `FI_RUN31_TRACE_DIR` to the directory containing `run31_best_combo.routes.jsonl` and `run31_d_gdn_fused.routes.jsonl`. Quality comparisons use the reference JSONL passed via `FI_QUAL_REF_BF16`. Plans that measure Basalt prompts use `FI_EXTRA_BENCH=fixtures/ninfer_jsonl.json,fixtures/basalt_bench.json,basaltbench.py`. The archived-run tests expect their original launchers or logs.
 
-Third-party material (vLLM, NInfer's benchmark request and wave seeds, Perence's H2H prompts, flash-linear-attention code via vLLM) is credited in `NOTICE`; the Apache-2.0 text is in `LICENSES/`. This repository has no licence of its own yet.
+Third-party material (vLLM, NInfer's benchmark request and wave seeds, Perence's H2H prompts, Basalt's benchmark prompts, flash-linear-attention code via vLLM) is credited in `NOTICE`. The Apache-2.0 text is in `LICENSES/`.
+
+Author: Pranav Aggarwal
+
+## LICENSE
+
+Licensed under the Apache License 2.0 (see `LICENSE`). Copyright 2026 Pranav Aggarwal. Third-party credits are in `NOTICE`.

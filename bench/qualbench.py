@@ -572,6 +572,7 @@ class Client:
             self.headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
         self.model = args.model
         self.perence = args.perence
+        self.teacher_distributions = getattr(args, "teacher_distributions", False)
         self.timeout = args.timeout
         self.deadline = deadline
 
@@ -787,7 +788,7 @@ def load_reference(path, items):
     return usable
 
 
-def compare(client, item, ref):
+def compare(client, item, ref, *, teacher_distributions=False):
     candidate = client.chat(item, token_ids=True)
     prompt_ids = ref["prompt_token_ids"]
     check(candidate["prompt_token_ids"] == prompt_ids, "candidate chat prompt IDs differ from reference")
@@ -811,6 +812,8 @@ def compare(client, item, ref):
             "ref_logprob": ref_lp, "candidate_ref_token_logprob": cand_lp,
             "logprob_delta": cand_lp - ref_lp,
         })
+        if teacher_distributions:
+            positions[-1]["candidate_top_logprobs"] = cand_top
     return {
         "first_divergence": divergence, "ref_tokens": len(ref_ids), "candidate_tokens": len(cand_ids),
         "candidate_token_ids": cand_ids, "candidate_finish_reason": candidate["finish_reason"],
@@ -927,7 +930,8 @@ def run_item(client, mode, item, reference):
             row.update(result, schema_version=SCHEMA_VERSION, greedy=GREEDY,
                        chat_template_kwargs=TEMPLATE, seed=SEED)
         elif mode == "cmp":
-            row.update(compare(client, item, reference[item["id"]]))
+            row.update(compare(client, item, reference[item["id"]],
+                               teacher_distributions=getattr(client, "teacher_distributions", False)))
         else:
             raise BenchError("tasks rows are produced by run_task_item")
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
@@ -1111,6 +1115,8 @@ def main():
     parser.add_argument("--model", default="qwen4", help="served model name")
     parser.add_argument("--out", type=Path, help="output directory (required with --mode)")
     parser.add_argument("--ref", type=Path, help="reference JSONL (cmp only)")
+    parser.add_argument("--teacher-distributions", action="store_true",
+                        help="include candidate top-20 logprobs in comparison rows")
     parser.add_argument("--prompts", type=Path, default=Path(__file__).with_name("prompts_smoke.jsonl"),
                         help="smoke JSONL to append the embedded quality prompts to")
     parser.add_argument("--task-seed", type=int, default=20261210, help="synthetic task dataset seed")

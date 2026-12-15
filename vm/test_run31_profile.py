@@ -26,8 +26,15 @@ ROOT = VM.parent
 PIN = "32f238dfd7a7c9675fc3ab70ea8632c9d4bcb180"
 
 
-def launcher_assets(plan="run31"):
+def historical_launcher(plan):
     source = VM / f"_launch_g4v{plan.removeprefix('run')}.py"
+    if not source.is_file():
+        raise unittest.SkipTest(f"{plan} historical launcher is unavailable")
+    return source
+
+
+def launcher_assets(plan="run31"):
+    source = historical_launcher(plan)
     text = source.read_text()
     tree = ast.parse(text, str(source))
     assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
@@ -312,9 +319,11 @@ class Tests(unittest.TestCase):
         settings = [node for node in tree.body if isinstance(node, ast.Assign)
                     and any(t.id in targets for t in node.targets if isinstance(t, ast.Name))]
         exec(compile(ast.Module(body=settings, type_ignores=[]), "<smoke constants>", "exec"), runner)
-        originals = [("26f7", "q_nvfp4x_best_combo"), ("29bf7", "d_repeat")]
+        originals = [("26", "q_nvfp4x_best_combo"), ("29b", "d_repeat")]
+        if any(not (ROOT / f"out/run{run}.log").is_file() for run, _ in originals):
+            self.skipTest("requires the archived run26 and run29b logs as out/run26.log and out/run29b.log")
         logs = [
-            next(line for line in (ROOT / f"out/smoke_g4v{run}.run.log").read_text().splitlines()
+            next(line for line in (ROOT / f"out/run{run}.log").read_text().splitlines()
                  if f" START {tag} " in line)
             for run, tag in originals
         ]
@@ -339,7 +348,7 @@ class Tests(unittest.TestCase):
         consts = [node for node in tree.body if isinstance(node, ast.Assign)
                   and any(t.id == "RUN31_WQ_CONFIG" for t in node.targets if isinstance(t, ast.Name))]
         exec(compile(ast.Module(body=consts, type_ignores=[]), "<k30 constants>", "exec"), runner)
-        archive = ROOT / "out/smoke_g4v30f6.results.tgz"
+        archive = ROOT / "out/run30.results.tgz"
         if archive.is_file():  # the embedded config is byte-for-byte run30's validated bench output
             with tarfile.open(archive) as tgz:
                 member = tgz.extractfile("runs/reference/kernel30/runs/wq_config.json")

@@ -62,3 +62,38 @@ under the MIT licence:
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
+
+bench/fixtures/basalt_bench.json contains the token IDs from Basalt v0.7.3
+(revision 7e8de8d), data/bench/{conv,struct,prose}.ids, with benchmark settings
+used by bench/basaltbench.py. The vm/basalt_g4.py runner uses that pinned
+checkout and includes short excerpts as source anchors for its streaming adapter.
+Basalt is licensed under the MIT License.
+
+https://github.com/jesdga95/basalt/tree/7e8de8d/data/bench
+
+  MIT License
+
+  Copyright (c) 2026 Jesús Gulfo
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+engine/kernels/fi_moe_align1cta.py is our own Triton code. Its single-CTA launch
+structure follows the MoE alignment kernel in SGLang
+(https://github.com/sgl-project/sglang, commit 762f164, Apache License 2.0,
+copy in LICENSES/Apache-2.0.txt). No SGLang source is included.
